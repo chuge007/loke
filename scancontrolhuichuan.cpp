@@ -43,6 +43,9 @@ constexpr int kCmdQuietMs         = 120;
 constexpr int kOtherAxisRefreshMs = 1000;
 // 0x80 写出后要等这么久才拿回包重建坐标偏移：更早的在途回包还是旧坐标
 constexpr int kAnchorGuardMs = 250;
+// 位置回包的合理性上限：只拦明显离谱的解析错位，不是行程限制。
+// 实际行程由界面轴长决定，这里必须远大于任何可能的导轨长度。
+constexpr double kMaxPlausibleMm = 100000.0;
 
 // 把发出的帧翻译成可读文字，日志里直接看出发了什么、给哪个轴、目标多少
 QString describeFrame(const QByteArray& f)
@@ -333,10 +336,11 @@ void ScanControlHuiChuan::dispatchAxisMm(uint8_t axisId, double mm, bool strictA
         qCDebug(lcBus) << axisName << "轴迟到/多余回包, 当前查询轴 =" << lastQueriedAxisId;
     }
 
-    // 超量程：设备实际行程远小于 1000 mm，多半是解析错位
-    if (qAbs(mm) > 1000.0) {
+    // 合理性上限：只拦明显离谱的解析错位，不是行程限制。
+    // 旧值 1000mm 会把行程/目标超过 1000mm 的正常回包全部丢掉，导致永远到不了位。
+    if (qAbs(mm) > kMaxPlausibleMm) {
         stat.rejects++;
-        qCWarning(lcPos) << axisName << "轴位置超量程被丢弃:" << mm << "mm";
+        qCWarning(lcPos) << axisName << "轴位置超出合理范围被丢弃:" << mm << "mm";
         return;
     }
 

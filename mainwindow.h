@@ -51,7 +51,6 @@ public:
     // 扫查过程统计，扫查结束时输出一行汇总
     QElapsedTimer scanElapsed;
     int scanResendTotal = 0;      //卡滞重发次数
-    int scanForcedTotal = 0;      //超时强制跳点次数(这些点可能漏扫)
     void enableManualControls();
 
     bool freeMotionActive = false;
@@ -86,7 +85,7 @@ public:
     float ylenght;
     float step;
 
-    Point2D position;
+    Point2D position = {0, 0};
 
 
 private:

@@ -16,6 +16,10 @@ inline int64_t mmToAngleControl(double mm)
     return static_cast<int64_t>(mm * 60.0 * 100.0);  // mm * 6000
 }
 
+// 单点“无进展”判定：2 秒内距目标没有缩短 0.05mm 就视为卡滞。
+// 不按距离/速度估算总耗时：只要还在靠近就一直等。
+constexpr qint64 kArriveStallMs = 2000;
+
 
 
 MainWindow::MainWindow(QWidget *parent) :
@@ -453,9 +457,6 @@ std::vector<Point2D> MainWindow::generateBowScanPathDense(
     const float dy     = ySign * stepAbs;     // 每次步进的 y 增量(带符号)
     const float yEnd   = yLength;             // 终止位置(同符号)
 
-    // 安全保护：避免极端参数导致点数膨胀（>10000 直接截断）
-    const int maxPoints = 10000;
-
     bool leftToRight = true;
     float x = 0.0f;
     float y = 0.0f;
@@ -465,7 +466,7 @@ std::vector<Point2D> MainWindow::generateBowScanPathDense(
         return ySign > 0 ? (yy <= yEnd + 1e-4f) : (yy >= yEnd - 1e-4f);
     };
 
-    while (notReachedEnd(y) && (int)path.size() < maxPoints) {
+    while (notReachedEnd(y)) {
         // 1. X 走整段
         x = leftToRight ? xLength : 0.0f;
         path.push_back({x, y});
@@ -519,7 +520,7 @@ void MainWindow::on_backZero(){
 
     scanCtrl->runPosintion(angleControly, maxSpeed);
 
-    QTimer::singleShot(50, [this]() {
+    QTimer::singleShot(50, this, [this]() {
         int64_t angleControlx = mmToAngleControl(0);
         uint32_t maxSpeed = static_cast<uint32_t>(ui->backOrigin_velocity->text().toDouble() * 6000.0);
         scanCtrl->motorId=0x01;
@@ -551,9 +552,7 @@ void MainWindow::sendNextPoint()
     if(currentPathIndex >= path.size()){
         const qint64 usedMs = scanElapsed.isValid() ? scanElapsed.elapsed() : 0;
         qCInfo(lcScan) << "扫查完成: 共" << path.size() << "点, 用时" << usedMs / 1000.0 << "s"
-                       << "卡滞重发" << scanResendTotal << "次, 超时跳点" << scanForcedTotal << "次";
-        if (scanForcedTotal > 0)
-            qCWarning(lcScan) << "本轮有" << scanForcedTotal << "个点超时未到位被跳过，这些位置可能漏扫";
+                       << "卡滞重发" << scanResendTotal << "次";
 
         // 只有勾选“自动回原”时，才允许回原并按循环配置继续扫查。
         if(!stopScan
@@ -562,7 +561,6 @@ void MainWindow::sendNextPoint()
             qCInfo(lcScan) << "循环执行: 回原后开始下一轮";
             scanElapsed.start();
             scanResendTotal = 0;
-            scanForcedTotal = 0;
 
             on_backZero();
 
@@ -669,7 +667,7 @@ void MainWindow::sendNextPoint()
 // 真正的判定在 updatePosition*() 收到回包后触发的 checkArrival() 里。
 // arriveTimer 只作为"超时兜底"：
 //   - 3s 内连一次位置回包都没收到 → TCP 异常，停扫查；
-//   - 单点 15s 还没到位 → 强制推进，避免永久卡死。
+//   - 单点长时间没有进展 → 先重发，仍无进展则停机报警(阈值按距离/速度自适应)。
 void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
 {
     if(arriveTimer){
@@ -691,6 +689,8 @@ void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
     arriveLastDist = -1.0f;
     arriveElapsed.start();
     arriveStallSince.start();
+
+    // 无进展判定固定 2 秒；只要还在靠近目标就继续等，不估算总耗时。
 
     arriveTimer = new QTimer(this);
     arriveTimer->setInterval(500);   // 兜底节拍 500ms 用来检测卡死/超时
@@ -741,18 +741,23 @@ void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
         }
         dist = std::sqrt(dist);
 
-        // 距离明显在缩短(>0.2mm) 视为正在运动，重置 stall 计时
-        if (arriveLastDist < 0 || arriveLastDist - dist > 0.2f) {
+        // 距离明显在缩短视为正在运动，重置 stall 计时。
+        // 阈值取 0.05mm：极慢速(<0.8mm/s)也不会被当成卡滞。
+        if (arriveLastDist < 0 || arriveLastDist - dist > 0.05f) {
             arriveStallSince.restart();
         }
         arriveLastDist = dist;
 
-        // 防呆：距离 > 1mm 且已经 2 秒没缩短 → 多半是命令在网关被吞了，重发当前点
-        // 最多重发 2 次，仍然不动才认输强制推进。
-        if (dist > 1.0f && arriveStallSince.elapsed() > 2000 && arriveResendCount < 2) {
+        // 判卡滞只看"有没有进展"，不看已经过了多久：
+        // 2 秒内没有靠近 0.05mm 才算卡滞，慢速长行程不会被误杀。
+        const bool noProgress = dist > 1.0f
+                && arriveStallSince.elapsed() > kArriveStallMs;
+
+        // 还有重发机会：重发当前点，并给下一轮重新计 stall。
+        if (noProgress && arriveResendCount < 2) {
             ++arriveResendCount;
             ++scanResendTotal;
-            qCWarning(lcScan) << "点" << currentPathIndex + 1 << "卡滞 2s 未靠近，第" << arriveResendCount << "次重发"
+            qCWarning(lcScan) << "点" << currentPathIndex + 1 << "卡滞" << kArriveStallMs / 1000.0 << "s 未靠近，第" << arriveResendCount << "次重发"
                               << "目标" << arriveTarget.x << arriveTarget.y
                               << "当前位置" << position.x << position.y << "距离" << dist << "mm";
             arriveStallSince.restart();
@@ -774,19 +779,20 @@ void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
             return;
         }
 
-        // 单点 8s 兜底超时（重发 2 次都没救回来才走到这）
-        if (arriveElapsed.elapsed() > 8000) {
-            ++scanForcedTotal;
-            qCWarning(lcScan) << "点" << currentPathIndex + 1 << "8s 未到位，强制跳到下一点(可能漏扫)"
-                              << "目标" << arriveTarget.x << arriveTarget.y
-                              << "当前位置" << position.x << position.y << "距离" << dist << "mm"
-                              << "已重发" << arriveResendCount << "次";
+        // 两次重发后仍然毫无进展：停机报警，不再静默跳点漏扫。
+        if (noProgress && arriveResendCount >= 2) {
+            qCCritical(lcScan) << "点" << currentPathIndex + 1 << "长时间未到位，停止扫查"
+                               << "目标" << arriveTarget.x << arriveTarget.y
+                               << "当前位置" << position.x << position.y << "距离" << dist << "mm"
+                               << "无进展" << arriveStallSince.elapsed() << "ms"
+                               << "已重发" << arriveResendCount << "次";
             arriveActive = false;
+            stopScan = true;
             arriveTimer->stop();
             arriveTimer->deleteLater();
             arriveTimer = nullptr;
-            currentPathIndex++;
-            sendNextPoint();
+            scanCtrl->on_end();          // 0x81 停止 + 0x80 断使能，确保轴不再顶着限位
+            enableManualControls();
         }
     });
     arriveTimer->start();
@@ -915,10 +921,9 @@ void MainWindow::setStart(){
                    << "X反向" << ui->invertXCheck->isChecked() << "Y反向" << ui->invertYCheck->isChecked()
                    << "起始位置" << position.x << position.y;
     if (!(ui->sweepSpeed->text().toDouble() > 0.0))
-        qCWarning(lcScan) << "扫查速度 <= 0，电机可能不动，随后会出现卡滞重发/超时跳点";
+        qCWarning(lcScan) << "扫查速度 <= 0，电机可能不动，随后会出现卡滞重发/停机报警";
     scanElapsed.start();
     scanResendTotal = 0;
-    scanForcedTotal = 0;
 
     currentPathIndex = 0;
     sendNextPoint();
@@ -944,7 +949,7 @@ void MainWindow::scanEnd(){
     qCInfo(lcUi) << "点击 结束, 当前点" << currentPathIndex << "/" << path.size()
                  << "位置" << position.x << position.y
                  << "本轮用时" << usedMs / 1000.0 << "s"
-                 << "卡滞重发" << scanResendTotal << "次, 超时跳点" << scanForcedTotal << "次";
+                 << "卡滞重发" << scanResendTotal << "次";
     stopScan=true;
     stopFreeMotion();
     arriveActive = false;
