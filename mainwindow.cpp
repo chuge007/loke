@@ -17,8 +17,55 @@ inline int64_t mmToAngleControl(double mm)
 }
 
 // 单点“无进展”判定：2 秒内距目标没有缩短 0.05mm 就视为卡滞。
-// 不按距离/速度估算总耗时：只要还在靠近就一直等。
 constexpr qint64 kArriveStallMs = 2000;
+// 被检测轴超过这么久没有新的有效位置回包，就暂停卡滞计时：
+// 此时无法区分“电机没动”和“回包丢了/被网关改坏”，不能按卡滞处理。
+constexpr qint64 kPosFeedbackFreshMs = 1500;
+// 运动到位预计时间 = 距离/限速 × 安全系数 + 固定余量（覆盖加减速/通信延迟/速度偏差）。
+// 在预计运动时间内，即使位置回包丢失也只保持轮询重试，不重发、不停机；
+// 超过预计运动时间后进入两阶段超时重发：
+//   第1阶段：1s 内每 200ms 重发一次，共 5 次；
+//   停等 500ms；第2阶段：1s 内每 100ms 重发一次，共 10 次；
+//   仍无回应/无进展才停机。总宽限约 2.6s，共 15 次重发。
+constexpr double kMoveTimeSafetyFactor = 1.2;
+constexpr qint64 kMoveTimeMarginMs = 2500;
+// 预计运动时间最小下限：避免距离≈0 时预计时间=0ms 立刻进入超时重发
+constexpr qint64 kMinExpectedMoveMs = 1000;
+// 防撞/堵转快速保护（放宽阈值避免误判）：
+//   启动宽限期内不判；正常运动距离应单调减小。
+//   只有被检测轴最近 kCollisionRecentFeedbackMs 内有有效位置回包时才参与判定，
+//   回包间歇期自动暂停并重置进展计时，避免网关波动/丢包被当成“没动”。
+//   若距离比历史最小距离变大超过 kCollisionReboundMm(撞后回弹/反向)，
+//   或反馈正常、距目标仍 >1mm 且 kCollisionNoProgressMs 无新进展(顶住不动)，才立即 0x81 停止。
+//   机械压力导致变慢但只要仍在靠近目标(刷新历史最好距离)就不会触发。
+constexpr qint64 kCollisionStartGraceMs = 1500;
+constexpr qint64 kCollisionNoProgressMs = 1500;
+constexpr qint64 kCollisionRecentFeedbackMs = 800;
+constexpr float  kCollisionReboundMm = 2.0f;
+constexpr int    kArriveTickMs = 100;               // 到位检测节拍(支持 200/100ms 重发节奏)
+constexpr qint64 kPostTimeoutPhase1IntervalMs = 200;
+constexpr int    kPostTimeoutPhase1Resends = 5;
+constexpr qint64 kPostTimeoutPhaseGapMs = 500;
+constexpr qint64 kPostTimeoutPhase2IntervalMs = 100;
+constexpr int    kPostTimeoutPhase2Resends = 10;
+constexpr int    kPostTimeoutMaxResends = kPostTimeoutPhase1Resends + kPostTimeoutPhase2Resends;
+
+// 超时后已重发 resendsDone 次时，距离下一次检查/重发需要等待多久
+static qint64 postTimeoutRetryWaitMs(int resendsDone)
+{
+    if (resendsDone < kPostTimeoutPhase1Resends)
+        return kPostTimeoutPhase1IntervalMs;
+    if (resendsDone == kPostTimeoutPhase1Resends)
+        return kPostTimeoutPhaseGapMs;
+    return kPostTimeoutPhase2IntervalMs;
+}
+
+// 日志用：距离上次有效位置回包多久
+static QString posAgeText(const QElapsedTimer& t, bool valid)
+{
+    return valid ? QString::number(t.elapsed()) + QStringLiteral("ms")
+                 : QString::fromUtf8("从未收到");
+}
 
 
 
@@ -89,7 +136,9 @@ void MainWindow::initWidget()
     scanCtrl = new ScanControlHuiChuan();
 
 
-    QString appDataPath = QCoreApplication::applicationDirPath()+"/date";
+    // 配置目录：程序目录可写时沿用程序目录/date；装到 Program Files 时
+    // 自动落到 %LOCALAPPDATA%/Locke/date，避免 QSettings 写入被拒绝。
+    QString appDataPath = lockeLog::dataRoot() + "/date";
     QDir dir(appDataPath);
     if (!dir.exists())
         dir.mkpath(".");
@@ -262,6 +311,8 @@ void MainWindow::updatePosition(float pos)
     float v = -pos;
     if (ui->invertXCheck->isChecked()) v = -v;
     position.x = v;
+    hasPosRxX = true;
+    lastPosRxX.restart();
     if (!firstPosReceived) qCInfo(lcPos) << "收到首个位置回包: X =" << v << "mm";
     firstPosReceived = true;
     ui->xCurPos->setText(QString::number(v, 'f', 2));
@@ -274,6 +325,8 @@ void MainWindow::updatePosition2(float pos)
     float v = pos;
     if (ui->invertYCheck->isChecked()) v = -v;
     position.y = v;
+    hasPosRxY = true;
+    lastPosRxY.restart();
     if (!firstPosReceived) qCInfo(lcPos) << "收到首个位置回包: Y =" << v << "mm";
     firstPosReceived = true;
     ui->yCurPos->setText(QString::number(v, 'f', 2));
@@ -359,6 +412,10 @@ void MainWindow::stopFreeMotion()
     freeMotionRangeY = 0.0f;
     freeMotionTargetX = 0.0f;
     freeMotionTargetY = 0.0f;
+    if (freeGuardTimer)
+        freeGuardTimer->stop();
+    freeBestDistX = -1.0f;
+    freeBestDistY = -1.0f;
 }
 
 void MainWindow::startFreeMotion()
@@ -366,6 +423,7 @@ void MainWindow::startFreeMotion()
     stopFreeMotion();
 
     arriveActive = false;
+    arriveManual = false;
     if (arriveTimer) {
         arriveTimer->stop();
         arriveTimer->deleteLater();
@@ -394,12 +452,125 @@ void MainWindow::startFreeMotion()
         sendXAxisUiTarget(freeMotionTargetX, axisCommandSpeed(true));
     }
     if (freeMotionAxisYEnabled) {
-        auto sendY = [this]() {
+        if (freeMotionAxisXEnabled) {
+            // 50ms 后发 Y；期间若点“结束”/切换流程则取消，避免结束后电机仍被带动
+            const quint64 flow = homeMotionSeq;
+            QTimer::singleShot(50, this, [this, flow]() {
+                if (!freeMotionActive || stopScan || homeMotionSeq != flow) {
+                    qCInfo(lcScan) << "自由运动: 流程已结束/切换，取消尚未发出的 Y 轴指令";
+                    return;
+                }
+                sendYAxisUiTarget(freeMotionTargetY, axisCommandSpeed(false));
+            });
+        } else {
             sendYAxisUiTarget(freeMotionTargetY, axisCommandSpeed(false));
-        };
-        if (freeMotionAxisXEnabled) QTimer::singleShot(50, this, sendY);
-        else sendY();
+        }
     }
+    startFreeMotionGuard();
+}
+
+void MainWindow::resetFreeAxisGuard(bool isX)
+{
+    if (isX) {
+        freeGraceX.restart();
+        freeProgressX.restart();
+        freeBestDistX = freeMotionAxisXEnabled
+                ? std::fabs(freeMotionTargetX - position.x) : -1.0f;
+    } else {
+        freeGraceY.restart();
+        freeProgressY.restart();
+        freeBestDistY = freeMotionAxisYEnabled
+                ? std::fabs(freeMotionTargetY - position.y) : -1.0f;
+    }
+}
+
+void MainWindow::startFreeMotionGuard()
+{
+    if (!freeGuardTimer) {
+        freeGuardTimer = new QTimer(this);
+        freeGuardTimer->setInterval(kArriveTickMs);
+        connect(freeGuardTimer, &QTimer::timeout, this, &MainWindow::checkFreeMotionGuard);
+    }
+    resetFreeAxisGuard(true);
+    resetFreeAxisGuard(false);
+    freeGuardTimer->start();
+}
+
+// 自由运动防撞/堵转保护：与扫查点位同一套判据。
+// 每个轴换向后重新计宽限期；回包不新鲜时暂停判定；回弹>2mm 或反馈新鲜 1.5s 无进展立即停机。
+void MainWindow::checkFreeMotionGuard()
+{
+    if (!freeMotionActive || stopScan) {
+        if (freeGuardTimer)
+            freeGuardTimer->stop();
+        return;
+    }
+
+    bool trigger = false;
+    QString axisName;
+    QString reason;
+    auto checkAxis = [&](bool isX) {
+        if (trigger)
+            return;
+        const bool enabled = isX ? freeMotionAxisXEnabled : freeMotionAxisYEnabled;
+        if (!enabled)
+            return;
+        const qint64 age = isX ? (hasPosRxX ? lastPosRxX.elapsed() : -1)
+                               : (hasPosRxY ? lastPosRxY.elapsed() : -1);
+        const bool recent = age >= 0 && age <= kCollisionRecentFeedbackMs;
+        const float target = isX ? freeMotionTargetX : freeMotionTargetY;
+        const float cur = isX ? position.x : position.y;
+        const float dist = std::fabs(target - cur);
+        float& best = isX ? freeBestDistX : freeBestDistY;
+        QElapsedTimer& progress = isX ? freeProgressX : freeProgressY;
+        const QElapsedTimer& grace = isX ? freeGraceX : freeGraceY;
+
+        if (!recent) {
+            // 回包间隙：重置进展计时，避免丢帧误判
+            progress.restart();
+            return;
+        }
+        if (best < 0)
+            best = dist;
+        if (dist < best - 0.05f) {
+            best = dist;
+            progress.restart();
+        }
+        if (grace.elapsed() <= kCollisionStartGraceMs || dist <= 1.0f)
+            return;
+
+        const bool rebound = (dist - best) > kCollisionReboundMm;
+        const bool stalled = progress.elapsed() >= kCollisionNoProgressMs;
+        if (rebound || stalled) {
+            trigger = true;
+            axisName = isX ? QStringLiteral("X") : QStringLiteral("Y");
+            reason = rebound ? QString::fromUtf8("检测到回弹/反向移动")
+                             : QString::fromUtf8("长时间无进展");
+        }
+    };
+    checkAxis(true);
+    checkAxis(false);
+
+    if (!trigger)
+        return;
+
+    qCCritical(lcScan) << "自由运动疑似碰撞/堵转，立即停止:" << axisName << "轴" << reason
+                       << "目标X" << freeMotionTargetX << "Y" << freeMotionTargetY
+                       << "当前位置" << position.x << position.y
+                       << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                       << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY);
+    stopFreeMotion();
+    stopScan = true;
+    arriveActive = false;
+    arriveManual = false;
+    ++homeMotionSeq;
+    if (arriveTimer) {
+        arriveTimer->stop();
+        arriveTimer->deleteLater();
+        arriveTimer = nullptr;
+    }
+    scanCtrl->on_end();
+    enableManualControls();
 }
 
 void MainWindow::checkFreeMotionX()
@@ -409,7 +580,9 @@ void MainWindow::checkFreeMotionX()
 
     freeMotionTargetX = (std::fabs(freeMotionTargetX) < 0.01f) ? freeMotionRangeX : 0.0f;
     qCDebug(lcScan) << "自由运动 X 换向, 新目标" << freeMotionTargetX;
+    scanCtrl->saveTrustedPositionNow();
     sendXAxisUiTarget(freeMotionTargetX, axisCommandSpeed(true));
+    resetFreeAxisGuard(true);
 }
 
 void MainWindow::checkFreeMotionY()
@@ -419,7 +592,9 @@ void MainWindow::checkFreeMotionY()
 
     freeMotionTargetY = (std::fabs(freeMotionTargetY) < 0.01f) ? freeMotionRangeY : 0.0f;
     qCDebug(lcScan) << "自由运动 Y 换向, 新目标" << freeMotionTargetY;
+    scanCtrl->saveTrustedPositionNow();
     sendYAxisUiTarget(freeMotionTargetY, axisCommandSpeed(false));
+    resetFreeAxisGuard(false);
 }
 
 
@@ -492,6 +667,12 @@ std::vector<Point2D> MainWindow::generateBowScanPathDense(
 void MainWindow::on_connectBtn_clicked(){
 
     qCInfo(lcUi) << "点击 连接/断开, 界面地址" << ui->IP_Edit->text() << ui->port_Edit->text();
+    // 点“连接”时重新套用 WiFi 策略：只让 TS_F1_8825 自动连接、其它热点手动，网卡最高性能。
+    // 按钮显示 discon 表示当前已连接、这次是断开操作，不需要重做 WiFi 设置。
+    if (ui->connectBtn->text() != QStringLiteral("discon")) {
+        qCInfo(lcUi) << "点击连接: 重新应用 WiFi 热点策略(仅 TS_F1_8825 自动)与网卡最高性能";
+        enforceWifiForGatewayConnect();
+    }
     bool portOk = false;
     const int port = ui->port_Edit->text().toInt(&portOk);
     if (!portOk || port <= 0 || port > 65535)
@@ -500,50 +681,79 @@ void MainWindow::on_connectBtn_clicked(){
     scanCtrl->setModbusPort(port);
 
 }
-void MainWindow::on_backZero(){
-
-    qCInfo(lcScan) << "回原: 当前位置" << position.x << position.y
-                   << "回原速度" << ui->backOrigin_velocity->text() << "mm/s";
-    if (!(ui->backOrigin_velocity->text().toDouble() > 0.0))
+// 下发回原(目标 0)位置指令，返回本次序号；尚未发出的延迟 Y 指令可用 homeMotionSeq 取消
+quint64 MainWindow::issueHomeMotion()
+{
+    const double speedMmS = ui->backOrigin_velocity->text().toDouble();
+    if (!(speedMmS > 0.0))
         qCWarning(lcScan) << "回原速度 <= 0，电机不会运动";
-    stopFreeMotion();
-    arriveActive = false;
-
-
-    int64_t angleControly = mmToAngleControl(0);
-
-
-    uint32_t maxSpeed = static_cast<uint32_t>(ui->backOrigin_velocity->text().toDouble() * 6000.0);
+    const uint32_t maxSpeed = static_cast<uint32_t>(speedMmS * 6000.0);
+    const quint64 seq = ++homeMotionSeq;
+    const int64_t angleControl = mmToAngleControl(0);
 
     // 两轴回零命令进入控制器发送队列串行发出，期间位置轮询照常进行
-    scanCtrl->motorId=0x02;
+    scanCtrl->motorId = 0x02;
+    scanCtrl->runPosintion(angleControl, maxSpeed);
 
-    scanCtrl->runPosintion(angleControly, maxSpeed);
-
-    QTimer::singleShot(50, this, [this]() {
-        int64_t angleControlx = mmToAngleControl(0);
-        uint32_t maxSpeed = static_cast<uint32_t>(ui->backOrigin_velocity->text().toDouble() * 6000.0);
-        scanCtrl->motorId=0x01;
-
-        scanCtrl->runPosintion(angleControlx, maxSpeed);
-
-
+    QTimer::singleShot(50, this, [this, seq, maxSpeed]() {
+        if (homeMotionSeq != seq) {
+            qCInfo(lcScan) << "回原: 已取消尚未发出的 Y 轴回原指令";
+            return;
+        }
+        scanCtrl->motorId = 0x01;
+        scanCtrl->runPosintion(mmToAngleControl(0), maxSpeed);
     });
+    return seq;
+}
 
-    ui->xAddBtn->setEnabled(true);
+void MainWindow::on_backZero(){
+    qCInfo(lcScan) << "回原: 当前位置" << position.x << position.y
+                   << "回原速度" << ui->backOrigin_velocity->text() << "mm/s";
+    if (!stopScan || arriveActive || freeMotionActive) {
+        // 扫查/自由运动/上一次回原还在进行：先完整执行结束流程(停电机、清路径与定时器)再回原
+        qCInfo(lcScan) << "回原: 当前有扫查/运动进行中(扫查中" << !stopScan
+                       << "到位检测" << arriveActive << "自由运动" << freeMotionActive
+                       << ")，先结束当前流程再回原";
+        stopScan = true;
+        stopFreeMotion();
+        arriveActive = false;
+        arriveManual = false;
+        ++homeMotionSeq;
+        if (arriveTimer) {
+            arriveTimer->stop();
+            arriveTimer->deleteLater();
+            arriveTimer = nullptr;
+        }
+        currentPathIndex = 0;
+        path.clear();
+        scanCtrl->on_end();
+    }
 
-    ui->xSubBtn->setEnabled(true);
+    if (!(ui->backOrigin_velocity->text().toDouble() > 0.0)) {
+        qCWarning(lcScan) << "回原速度 <= 0，未执行回原";
+        enableManualControls();
+        return;
+    }
 
-    ui->yAddBtn->setEnabled(true);
+    // 回原途中禁用人工操作，避免点动/设零/再次运动与回原到位检测冲突
+    ui->xAddBtn->setEnabled(false);
+    ui->xSubBtn->setEnabled(false);
+    ui->yAddBtn->setEnabled(false);
+    ui->ySubBtn->setEnabled(false);
+    ui->backOrigin_velocity->setEnabled(false);
+    ui->jog_velocity->setEnabled(false);
+    ui->setMOrigin->setEnabled(false);
 
-    ui->ySubBtn->setEnabled(true);
-
-    ui->backOrigin_velocity->setEnabled(true);
-
-    ui->jog_velocity->setEnabled(true);
-
-    ui->setMOrigin->setEnabled(true);
-
+    const quint64 seq = issueHomeMotion();
+    // 两轴指令都发出后，启动与扫查同一套到位/防撞/超时重发检测
+    QTimer::singleShot(100, this, [this, seq]() {
+        if (homeMotionSeq != seq) {
+            qCInfo(lcScan) << "回原: 到位监控启动已取消(已有新流程接管)";
+            return;
+        }
+        Point2D originPt{0.0f, 0.0f};
+        startArriveCheck(originPt, true, true, true);
+    });
 }
 
 
@@ -562,7 +772,8 @@ void MainWindow::sendNextPoint()
             scanElapsed.start();
             scanResendTotal = 0;
 
-            on_backZero();
+            // 扫查中途的循环回原沿用扫查到位检测（已有防撞保护），不走手动回原模式
+            issueHomeMotion();
 
             currentPathIndex = 0;
             Point2D originPt;
@@ -616,7 +827,7 @@ void MainWindow::sendNextPoint()
     // 第一点：电机不一定真的在原点，强制把两个物理轴都发一遍当作"go-home"
     if (currentPathIndex == 0) { xMotorChanged = true; yMotorChanged = true; }
 
-    qCInfo(lcScan) << "点" << currentPathIndex + 1 << "/" << path.size()
+    qCInfo(lcScan) << arrivePointLabel() << "/" << path.size()
                    << "目标(扫查,步进)" << p.x << p.y
                    << "电机坐标(X,Y)" << currentTargets.x << currentTargets.y
                    << "下发X" << xMotorChanged << "下发Y" << yMotorChanged;
@@ -639,11 +850,24 @@ void MainWindow::sendNextPoint()
     };
 
     if (xMotorChanged && yMotorChanged) {
-        // 两轴都要动：X 立即发，Y 隔 50ms 防粘帧，再延迟启动到位检测
+        // 两轴都要动：X 立即发，Y 隔 50ms 防粘帧，再延迟启动到位检测。
+        // 结束/回原/新流程会递增 homeMotionSeq 或 stopScan=true，未发出的延迟指令自动取消。
+        const quint64 flow = homeMotionSeq;
         sendX();
-        QTimer::singleShot(50, this, sendY);
+        QTimer::singleShot(50, this, [this, flow, currentTargets, yMaxSpeed]() {
+            if (stopScan || homeMotionSeq != flow) {
+                qCInfo(lcScan) << "扫查: 流程已结束/切换，取消尚未发出的 Y 轴点位指令";
+                return;
+            }
+            scanCtrl->motorId  = 0x01;
+            scanCtrl->runPosintion(mmToAngleControl(currentTargets.y), yMaxSpeed);
+        });
         // 在Y轴命令发送后再启动检测（100ms = 50ms发Y + 50ms余量）
-        QTimer::singleShot(100, this, [this, p]() {
+        QTimer::singleShot(100, this, [this, p, flow]() {
+            if (stopScan || homeMotionSeq != flow) {
+                qCInfo(lcScan) << "扫查: 流程已结束/切换，取消延迟启动的到位监控";
+                return;
+            }
             startArriveCheck(p, true, true);  // 两轴都要检测
         });
     } else if (xMotorChanged) {
@@ -668,16 +892,18 @@ void MainWindow::sendNextPoint()
 // arriveTimer 只作为"超时兜底"：
 //   - 3s 内连一次位置回包都没收到 → TCP 异常，停扫查；
 //   - 单点长时间没有进展 → 先重发，仍无进展则停机报警(阈值按距离/速度自适应)。
-void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
+void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY, bool manual)
 {
+    ++arriveToken;
     if(arriveTimer){
         arriveTimer->stop();
         arriveTimer->deleteLater();
         arriveTimer = nullptr;
     }
-    if(stopScan){
+    if(stopScan && !manual){
         qCDebug(lcScan) << "到位检测未启动: 扫查已停止";
         arriveActive = false;
+        arriveManual = false;
         return;
     }
 
@@ -685,15 +911,71 @@ void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
     arriveCheckX = checkX;  // 保存X轴检测标志
     arriveCheckY = checkY;  // 保存Y轴检测标志
     arriveActive = true;
+    arriveManual = manual;
     arriveResendCount = 0;
     arriveLastDist = -1.0f;
     arriveElapsed.start();
     arriveStallSince.start();
+    arriveStallAccumMs = 0;
+    arriveStallPaused = false;
+    arriveExpectedReached = false;
+    arriveProgressSince.start();
+    arriveBestDist = -1.0f;
 
-    // 无进展判定固定 2 秒；只要还在靠近目标就继续等，不估算总耗时。
+    // 预估本次运动到位需要的时间：距离 / 限速 × 安全系数 + 固定余量。
+    // 在此之前收不到有效位置回包只保持轮询重试，不停机也不消耗重发次数。
+    double expectedMoveMs = 0.0;
+    const bool scanAxisIsX = (ui->comboBox_2->currentIndex() == 0);
+    const double xSpeedMmS = axisCommandSpeed(true) / 6000.0;   // 6000 个 0.01°/s = 1 mm/s
+    const double ySpeedMmS = axisCommandSpeed(false) / 6000.0;
+    auto addExpected = [&expectedMoveMs](float targetUi, float curUi, double speedMmS) {
+        const double d = std::fabs(double(targetUi) - double(curUi));
+        if (d > 0.0 && speedMmS > 0.01) {
+            const double ms = d / speedMmS * 1000.0;
+            if (ms > expectedMoveMs)
+                expectedMoveMs = ms;
+        }
+    };
+    double initialDistSq = 0.0;
+    if (manual) {
+        // 手动回原：两轴都以回原速度回 0，距离按界面坐标到原点计算
+        const double backSpeedMmS = ui->backOrigin_velocity->text().toDouble();
+        if (backSpeedMmS > 0.01) {
+            addExpected(0.0, position.x, backSpeedMmS);
+            addExpected(0.0, position.y, backSpeedMmS);
+        }
+        initialDistSq = double(position.x) * position.x + double(position.y) * position.y;
+    } else if (scanAxisIsX) {
+        if (checkX) { addExpected(target.x, position.x, xSpeedMmS); const float dx = target.x - position.x; initialDistSq += dx * dx; }
+        if (checkY) { addExpected(target.y, position.y, ySpeedMmS); const float dy = target.y - position.y; initialDistSq += dy * dy; }
+    } else {
+        if (checkX) { addExpected(target.y, position.x, xSpeedMmS); const float dx = target.y - position.x; initialDistSq += dx * dx; }
+        if (checkY) { addExpected(target.x, position.y, ySpeedMmS); const float dy = target.x - position.y; initialDistSq += dy * dy; }
+    }
+    const float initialDist = float(std::sqrt(initialDistSq));
+    arriveBestDist = initialDist;
+    arriveExpectedMs = expectedMoveMs > 0.0
+            ? qint64(expectedMoveMs * kMoveTimeSafetyFactor) + kMoveTimeMarginMs
+            : 0;
+    if ((checkX || checkY) && arriveExpectedMs < kMinExpectedMoveMs)
+        arriveExpectedMs = kMinExpectedMoveMs;
+    // 初始位置已经在到达容差(0.5mm)内、且本次扫查已经收到过真实位置回包：
+    // 不需要等下一次回包/重发，直接触发一次到位判定进入下一点
+    if ((checkX || checkY) && firstPosReceived && initialDist <= 0.5f) {
+        QTimer::singleShot(0, this, [this]() {
+            if (arriveActive && (arriveManual || !stopScan))
+                checkArrival();
+        });
+    }
+    if (arriveExpectedMs > 0) {
+        qCDebug(lcScan) << arrivePointLabel() << "预计运动时间" << arriveExpectedMs
+                        << "ms (理论" << qint64(expectedMoveMs) << "ms, X限速" << xSpeedMmS
+                        << "mm/s Y限速" << ySpeedMmS << "mm/s) 目标" << arriveTarget.x << arriveTarget.y
+                        << "当前位置" << position.x << position.y;
+    }
 
     arriveTimer = new QTimer(this);
-    arriveTimer->setInterval(500);   // 兜底节拍 500ms 用来检测卡死/超时
+    arriveTimer->setInterval(kArriveTickMs);   // 100ms 节拍：支持超时后 200ms/100ms 重发节奏
     connect(arriveTimer, &QTimer::timeout, this, [this]() {
         if (!arriveActive) {
             arriveTimer->stop();
@@ -701,22 +983,10 @@ void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
             arriveTimer = nullptr;
             return;
         }
-        if (!firstPosReceived) {
-            if (arriveElapsed.elapsed() > 3000) {
-                qCCritical(lcScan) << "扫查中止: 3s 内没有收到任何位置回包，检查网关连接和电机通讯"
-                                   << "点" << currentPathIndex + 1 << "/" << path.size()
-                                   << "目标" << arriveTarget.x << arriveTarget.y
-                                   << "界面位置" << position.x << position.y
-                                   << "网关" << ui->IP_Edit->text() << ui->port_Edit->text();
-                arriveActive = false;
-                stopScan = true;
-                arriveTimer->stop();
-                arriveTimer->deleteLater();
-                arriveTimer = nullptr;
-                enableManualControls();
-            }
-            return;
-        }        // 当前距离：只检测需要运动的轴，避免非运动轴漂移影响判定
+        // 不再因为“3s 内没收到任何位置回包”就直接停扫：
+        // 预计运动时间内拿不到有效位置只说明回包有问题，持续轮询重试即可；
+        // 是否停机由下面的“预计运动时间 → 2s 重试窗口 → 重发 2 次后停机”节奏决定。
+        // 当前距离：只检测需要运动的轴，避免非运动轴漂移影响判定
         float dist = 0.0f;
         if (ui->comboBox_2->currentIndex() == 0) {
             // 扫查轴是X，步进轴是Y
@@ -741,52 +1011,229 @@ void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
         }
         dist = std::sqrt(dist);
 
+        const qint64 elapsedMs = arriveElapsed.elapsed();
+        // 首次越过预计运动时间：从这里开始才启用“重试判定 → 重发 2 次 → 停机”逻辑，
+        // 重置计时与重发预算，保证超过预计时间后仍按 2s 节奏重试再停。
+        const bool rawTimeUp = (arriveExpectedMs <= 0) || (elapsedMs > arriveExpectedMs);
+        if (!arriveExpectedReached && rawTimeUp && arriveExpectedMs > 0) {
+            arriveExpectedReached = true;
+            arriveStallSince.restart();
+            arriveStallAccumMs = 0;
+            arriveStallPaused = false;
+            arriveResendCount = 0;
+            qCWarning(lcScan) << arrivePointLabel()
+                              << "已超过预计运动时间" << arriveExpectedMs << "ms，开始重试判定"
+                              << "目标" << arriveTarget.x << arriveTarget.y
+                              << "当前位置" << position.x << position.y << "距离" << dist << "mm"
+                              << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                              << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY)
+                              << "检测轴 X:" << arriveCheckX << "Y:" << arriveCheckY;
+        }
+        const bool motionTimeUp = rawTimeUp;
+
+        // 反馈新鲜度：被检测轴必须有近期有效位置回包，才能区分
+        // “电机没动”和“回包丢了/被网关改坏”。
+        const qint64 xAgeMs = hasPosRxX ? lastPosRxX.elapsed() : -1;
+        const qint64 yAgeMs = hasPosRxY ? lastPosRxY.elapsed() : -1;
+        const bool xFresh = !arriveCheckX || (xAgeMs >= 0 && xAgeMs <= kPosFeedbackFreshMs);
+        const bool yFresh = !arriveCheckY || (yAgeMs >= 0 && yAgeMs <= kPosFeedbackFreshMs);
+        if (!xFresh || !yFresh) {
+            // 回包不新鲜/停更期间无法判断电机是否真的没动：
+            // 重置防撞进展计时与历史最短距离，恢复后重新给完整宽限期，
+            // 不能把通讯中断的时间算进“长时间无进展”导致恢复瞬间误停。
+            arriveProgressSince.restart();
+            arriveBestDist = -1.0f;
+            if (!motionTimeUp) {
+                // 预计运动时间内拿不到位置回包：只暂停卡滞判定、保持轮询重试，不停机
+                if (!arriveStallPaused) {
+                    arriveStallAccumMs += arriveStallSince.elapsed();
+                    arriveStallPaused = true;
+                    qCDebug(lcScan) << arrivePointLabel()
+                                    << "位置回包停更，运动预计时间内仅轮询重试"
+                                    << "预计" << arriveExpectedMs << "ms 已过" << elapsedMs << "ms"
+                                    << "目标" << arriveTarget.x << arriveTarget.y
+                                    << "当前位置" << position.x << position.y << "距离" << dist << "mm"
+                                    << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                                    << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY);
+                }
+                return;
+            }
+            // 已超过预计运动时间仍拿不到有效回包：两阶段重发
+            // 第1阶段 1s 内每 200ms 一次共 5 次 → 停等 500ms →
+            // 第2阶段 1s 内每 100ms 一次共 10 次 → 仍无回包才停机
+            if (!arriveStallPaused) {
+                arriveStallPaused = true;
+                arriveStallSince.restart();
+                arriveStallAccumMs = 0;
+            }
+            const qint64 noFeedbackMs = arriveStallSince.elapsed();
+            const qint64 waitMs = postTimeoutRetryWaitMs(arriveResendCount);
+            if (noFeedbackMs < waitMs)
+                return;
+            if (arriveResendCount < kPostTimeoutMaxResends) {
+                ++arriveResendCount;
+                ++scanResendTotal;
+                qCWarning(lcScan) << arrivePointLabel()
+                                  << "已超预计运动时间仍无有效位置回包，第" << arriveResendCount << "次重发"
+                                  << "阶段" << (arriveResendCount <= kPostTimeoutPhase1Resends ? 1 : 2)
+                                  << "目标" << arriveTarget.x << arriveTarget.y
+                                  << "当前位置" << position.x << position.y << "距离" << dist << "mm"
+                                  << "预计" << arriveExpectedMs << "ms 已过" << elapsedMs << "ms"
+                                  << "无回包" << noFeedbackMs << "ms"
+                                  << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                                  << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY)
+                                  << "重发轴 X:" << arriveCheckX << "Y:" << arriveCheckY;
+                arriveStallSince.restart();
+                arriveStallAccumMs = 0;
+                resendArrivePoint();
+                return;
+            }
+            qCCritical(lcScan) << arrivePointLabel() << "位置回包中断，停止扫查"
+                               << "目标" << arriveTarget.x << arriveTarget.y
+                               << "当前位置" << position.x << position.y << "距离" << dist << "mm"
+                               << "预计运动时间" << arriveExpectedMs << "ms 已过" << elapsedMs << "ms"
+                               << "重发" << arriveResendCount << "次后仍无有效回包"
+                               << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                               << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY)
+                               << "检测轴 X:" << arriveCheckX << "Y:" << arriveCheckY;
+            scanCtrl->logCommDiagnostics(QString::fromUtf8("位置回包中断"));
+            arriveActive = false;
+            arriveManual = false;
+            stopScan = true;
+            arriveTimer->stop();
+            arriveTimer->deleteLater();
+            arriveTimer = nullptr;
+            scanCtrl->on_end();          // 0x81 停止 + 0x80 断使能
+            enableManualControls();
+            return;
+        }
+        if (arriveStallPaused) {
+            arriveStallPaused = false;
+            arriveStallSince.restart();
+            qCInfo(lcScan) << "位置回包恢复，继续卡滞判定 点" << currentPathIndex + 1
+                           << "当前位置" << position.x << position.y << "距离" << dist << "mm"
+                           << "此前累计无进展" << arriveStallAccumMs << "ms";
+        }
+
         // 距离明显在缩短视为正在运动，重置 stall 计时。
         // 阈值取 0.05mm：极慢速(<0.8mm/s)也不会被当成卡滞。
         if (arriveLastDist < 0 || arriveLastDist - dist > 0.05f) {
             arriveStallSince.restart();
+            arriveStallAccumMs = 0;
         }
         arriveLastDist = dist;
 
-        // 判卡滞只看"有没有进展"，不看已经过了多久：
-        // 2 秒内没有靠近 0.05mm 才算卡滞，慢速长行程不会被误杀。
-        const bool noProgress = dist > 1.0f
-                && arriveStallSince.elapsed() > kArriveStallMs;
-
-        // 还有重发机会：重发当前点，并给下一轮重新计 stall。
-        if (noProgress && arriveResendCount < 2) {
-            ++arriveResendCount;
-            ++scanResendTotal;
-            qCWarning(lcScan) << "点" << currentPathIndex + 1 << "卡滞" << kArriveStallMs / 1000.0 << "s 未靠近，第" << arriveResendCount << "次重发"
-                              << "目标" << arriveTarget.x << arriveTarget.y
-                              << "当前位置" << position.x << position.y << "距离" << dist << "mm";
-            arriveStallSince.restart();
-            // 重发：暂存路径下标，调用一次 sendNextPoint 的命令下发逻辑会重新比 prev → p。
-            // 这里直接复用：currentPathIndex 不变，临时把它降一格再调 sendNextPoint，
-            // 但 sendNextPoint 会把 prev 取成 path[currentPathIndex-1]，依然准确。
-            // 简化做法：直接重发 X、Y 命令，不动 currentPathIndex。
-            const Point2D targetPhysical = pathPointToPhysicalTargets(arriveTarget);
-            const uint32_t xMaxSpeed = axisCommandSpeed(true);
-            const uint32_t yMaxSpeed = axisCommandSpeed(false);
-
-            scanCtrl->motorId  = 0x02;
-            scanCtrl->runPosintion(mmToAngleControl(targetPhysical.x), xMaxSpeed);
-
-            QTimer::singleShot(50, this, [this, targetPhysical, yMaxSpeed]() {
-                scanCtrl->motorId  = 0x01;
-                scanCtrl->runPosintion(mmToAngleControl(targetPhysical.y), yMaxSpeed);
-            });
+        // ---- 防撞/堵转快速保护（独立于超时重发逻辑）----
+        // 用“历史最小距离”衡量真实进展：被障碍挡住后回弹会让距离明显变大；
+        // 顶住不动则历史最小距离长时间不刷新。
+        // 仅在最近 kCollisionRecentFeedbackMs 内有有效位置回包时判定；
+        // 回包间歇期重置进展计时，避免把通讯丢帧误判成堵转。
+        const bool xRecent = !arriveCheckX
+                || (xAgeMs >= 0 && xAgeMs <= kCollisionRecentFeedbackMs);
+        const bool yRecent = !arriveCheckY
+                || (yAgeMs >= 0 && yAgeMs <= kCollisionRecentFeedbackMs);
+        if (!(xRecent && yRecent)) {
+            arriveProgressSince.restart();
+        } else {
+            if (arriveBestDist < 0 || dist < arriveBestDist) {
+                if (arriveBestDist < 0 || arriveBestDist - dist > 0.05f)
+                    arriveProgressSince.restart();
+                arriveBestDist = dist;
+            }
+        }
+        const bool collisionCheckable = (xRecent && yRecent)
+                && (arriveCheckX || arriveCheckY)
+                && dist > 1.0f
+                && elapsedMs > kCollisionStartGraceMs;
+        const bool rebound = collisionCheckable && (dist - arriveBestDist > kCollisionReboundMm);
+        const bool stalled = collisionCheckable && (arriveProgressSince.elapsed() >= kCollisionNoProgressMs);
+        if (rebound || stalled) {
+            qCCritical(lcScan) << arrivePointLabel() << "疑似碰撞/堵转，立即停止"
+                               << (rebound ? "检测到回弹/反向移动" : "长时间无进展")
+                               << "目标" << arriveTarget.x << arriveTarget.y
+                               << "当前位置" << position.x << position.y
+                               << "距离" << dist << "mm"
+                               << "最好距离" << arriveBestDist << "mm"
+                               << "无新进展" << arriveProgressSince.elapsed() << "ms"
+                               << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                               << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY)
+                               << "检测轴 X:" << arriveCheckX << "Y:" << arriveCheckY;
+            arriveActive = false;
+            arriveManual = false;
+            stopScan = true;
+            if (arriveTimer) {
+                arriveTimer->stop();
+                arriveTimer->deleteLater();
+                arriveTimer = nullptr;
+            }
+            scanCtrl->on_end();          // 0x81 停止 + 600ms 后 0x80 断使能
+            enableManualControls();
             return;
         }
 
-        // 两次重发后仍然毫无进展：停机报警，不再静默跳点漏扫。
-        if (noProgress && arriveResendCount >= 2) {
-            qCCritical(lcScan) << "点" << currentPathIndex + 1 << "长时间未到位，停止扫查"
+        // 判卡滞只看"有没有进展"，且只累计反馈正常的时间段：
+        // 预计运动时间内阈值 1.0mm(2s) 且只重试不停机；
+        // 超过预计运动时间后放宽到 0.5mm(未到达容差)，按两阶段节奏重发：
+        // 第1阶段 200ms×5次 → 停等500ms → 第2阶段 100ms×10次 → 仍无进展才停机。
+        const qint64 noProgressMs = arriveStallAccumMs + arriveStallSince.elapsed();
+        const qint64 requiredMs = motionTimeUp
+                ? postTimeoutRetryWaitMs(arriveResendCount) : kArriveStallMs;
+        const float stallDist = motionTimeUp ? 0.5f : 1.0f;
+        const bool noProgress = dist > stallDist && noProgressMs >= requiredMs;
+
+        if (noProgress && !motionTimeUp) {
+            // 预计运动时间内无进展：只重发当前点在测轴作为重试，不停机、不消耗重发预算
+            ++scanResendTotal;
+            qCWarning(lcScan) << arrivePointLabel() << "卡滞" << requiredMs / 1000.0
+                              << "s 未靠近，运动预计时间内重试重发（不停机）"
+                              << "目标" << arriveTarget.x << arriveTarget.y
+                              << "当前位置" << position.x << position.y << "距离" << dist << "mm"
+                              << "无进展" << noProgressMs << "ms"
+                              << "预计运动时间" << arriveExpectedMs << "ms 已过" << elapsedMs << "ms"
+                              << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                              << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY)
+                              << "重发轴 X:" << arriveCheckX << "Y:" << arriveCheckY;
+            arriveStallSince.restart();
+            arriveStallAccumMs = 0;
+            arriveStallPaused = false;
+            resendArrivePoint();
+            return;
+        }
+
+        if (noProgress && motionTimeUp) {
+            if (arriveResendCount < kPostTimeoutMaxResends) {
+                ++arriveResendCount;
+                ++scanResendTotal;
+                qCWarning(lcScan) << arrivePointLabel() << "已超预计运动时间仍卡滞"
+                                  << requiredMs / 1000.0 << "s 未靠近，第" << arriveResendCount << "次重发"
+                                  << "阶段" << (arriveResendCount <= kPostTimeoutPhase1Resends ? 1 : 2)
+                                  << "目标" << arriveTarget.x << arriveTarget.y
+                                  << "当前位置" << position.x << position.y << "距离" << dist << "mm"
+                                  << "无进展" << noProgressMs << "ms"
+                                  << "预计运动时间" << arriveExpectedMs << "ms 已过" << elapsedMs << "ms"
+                                  << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                                  << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY)
+                                  << "重发轴 X:" << arriveCheckX << "Y:" << arriveCheckY;
+                arriveStallSince.restart();
+                arriveStallAccumMs = 0;
+                arriveStallPaused = false;
+                resendArrivePoint();
+                return;
+            }
+            // 两阶段共 15 次重发后仍然毫无进展：停机报警，不再静默跳点漏扫。
+            qCCritical(lcScan) << arrivePointLabel() << "长时间未到位，停止扫查"
                                << "目标" << arriveTarget.x << arriveTarget.y
                                << "当前位置" << position.x << position.y << "距离" << dist << "mm"
-                               << "无进展" << arriveStallSince.elapsed() << "ms"
-                               << "已重发" << arriveResendCount << "次";
+                               << "预计运动时间" << arriveExpectedMs << "ms 已过" << elapsedMs << "ms"
+                               << "无进展" << noProgressMs << "ms"
+                               << "已重发" << arriveResendCount << "次"
+                               << "X反馈" << posAgeText(lastPosRxX, hasPosRxX)
+                               << "Y反馈" << posAgeText(lastPosRxY, hasPosRxY);
+            // 虽然此刻反馈还在新鲜阈值内，但若被检测轴已经很接近停更，也打一份现场诊断
+            if ((arriveCheckX && xAgeMs > 1000) || (arriveCheckY && yAgeMs > 1000))
+                scanCtrl->logCommDiagnostics(QString::fromUtf8("长时间未到位(反馈接近停更)"));
             arriveActive = false;
+            arriveManual = false;
             stopScan = true;
             arriveTimer->stop();
             arriveTimer->deleteLater();
@@ -798,13 +1245,50 @@ void MainWindow::startArriveCheck(Point2D target, bool checkX, bool checkY)
     arriveTimer->start();
 }
 
+QString MainWindow::arrivePointLabel() const
+{
+    return arriveManual ? QString::fromUtf8("手动回原")
+                        : QString::fromUtf8("点%1").arg(currentPathIndex + 1);
+}
+
+// 重发当前点在测的物理轴运动指令：
+// 只发给本次到位检测实际在等的轴，避免把静止轴设成控制器“主动轴”导致运动轴被降成心跳轮询。
+void MainWindow::resendArrivePoint()
+{
+    const Point2D targetPhysical = pathPointToPhysicalTargets(arriveTarget);
+    const uint32_t manualSpeed = static_cast<uint32_t>(
+                ui->backOrigin_velocity->text().toDouble() * 6000.0);
+    const uint32_t xMaxSpeed = arriveManual ? manualSpeed : axisCommandSpeed(true);
+    const uint32_t yMaxSpeed = arriveManual ? manualSpeed : axisCommandSpeed(false);
+    if (arriveCheckX) {
+        scanCtrl->motorId  = 0x02;
+        scanCtrl->runPosintion(mmToAngleControl(targetPhysical.x), xMaxSpeed);
+    }
+    if (arriveCheckY) {
+        if (arriveCheckX) {
+            const quint64 token = arriveToken;
+            QTimer::singleShot(50, this, [this, targetPhysical, yMaxSpeed, token]() {
+                if (!arriveActive || arriveToken != token) {
+                    qCInfo(lcScan) << "重发: 到位监控已结束/切换，取消尚未发出的 Y 轴重发指令";
+                    return;
+                }
+                scanCtrl->motorId  = 0x01;
+                scanCtrl->runPosintion(mmToAngleControl(targetPhysical.y), yMaxSpeed);
+            });
+        } else {
+            scanCtrl->motorId  = 0x01;
+            scanCtrl->runPosintion(mmToAngleControl(targetPhysical.y), yMaxSpeed);
+        }
+    }
+}
+
 
 // 事件驱动的到位判定：每次拿到真实位置回包就比一次距离，命中立刻推进。
 // 这样跟通讯节奏完全对齐，不会出现"等了几个 50ms 还没到位回包"的空等。
 // 关键修复：只检测实际运动的轴，避免非运动轴的微小漂移导致误判。
 void MainWindow::checkArrival()
 {
-    if (!arriveActive || stopScan || !firstPosReceived) return;
+    if (!arriveActive || (!arriveManual && stopScan) || !firstPosReceived) return;
 
     // 只检测需要运动的轴，避免非运动轴漂移影响判定
     float dist = 0.0f;
@@ -841,14 +1325,23 @@ void MainWindow::checkArrival()
     
     // 需要检测的轴都到位才算到位
     if (xArrived && yArrived) {
-        qCInfo(lcScan) << "点" << currentPathIndex + 1 << "到位, 误差" << dist << "mm, 耗时"
+        qCInfo(lcScan) << arrivePointLabel() << "到位, 误差" << dist << "mm, 耗时"
                        << arriveElapsed.elapsed() << "ms"
                        << "检测轴 X:" << arriveCheckX << "Y:" << arriveCheckY;
         arriveActive = false;
+        const bool wasManual = arriveManual;
+        arriveManual = false;
         if (arriveTimer) {
             arriveTimer->stop();
             arriveTimer->deleteLater();
             arriveTimer = nullptr;
+        }
+        // 每点到位立即落盘当前可信坐标（防止之后异常退出用旧坐标对齐）
+        scanCtrl->saveTrustedPositionNow();
+        if (wasManual) {
+            // 手动回原到位：保持使能停在原点，恢复人工操作
+            enableManualControls();
+            return;
         }
         currentPathIndex++;
         sendNextPoint();
@@ -862,6 +1355,15 @@ void MainWindow::checkArrival()
 void MainWindow::setStart(){
 
     qCInfo(lcUi) << "点击 开始, 自由运动" << ui->freeMotionCheck->isChecked();
+    // 开始新流程前取消可能还在进行的回原到位监控/延迟回原指令/自由运动保护
+    ++homeMotionSeq;
+    arriveActive = false;
+    arriveManual = false;
+    if (arriveTimer) {
+        arriveTimer->stop();
+        arriveTimer->deleteLater();
+        arriveTimer = nullptr;
+    }
     ui->xAddBtn->setEnabled(false);
 
     ui->xSubBtn->setEnabled(false);
@@ -891,13 +1393,8 @@ void MainWindow::setStart(){
         qCInfo(lcScan) << "开始自由运动: X范围" << freeMotionRangeX << "Y范围" << freeMotionRangeY;
         if (!freeMotionActive) {
             qCWarning(lcScan) << "自由运动未启动: 扫查轴长和步进轴长都为 0";
-            ui->xAddBtn->setEnabled(true);
-            ui->xSubBtn->setEnabled(true);
-            ui->yAddBtn->setEnabled(true);
-            ui->ySubBtn->setEnabled(true);
-            ui->backOrigin_velocity->setEnabled(true);
-            ui->jog_velocity->setEnabled(true);
-            ui->setMOrigin->setEnabled(true);
+            stopScan = true;
+            enableManualControls();
         }
         saveseting();
         return;
@@ -906,6 +1403,7 @@ void MainWindow::setStart(){
     path = generateBowScanPathDense(xlenght, ylenght, step);
     if(path.empty()) {
         qCWarning(lcScan) << "路径为空，未开始扫查: 检查扫查轴长/步进轴长/步进长度";
+        stopScan = true;
         enableManualControls();
         return;
     }
@@ -950,12 +1448,22 @@ void MainWindow::scanEnd(){
                  << "位置" << position.x << position.y
                  << "本轮用时" << usedMs / 1000.0 << "s"
                  << "卡滞重发" << scanResendTotal << "次";
+    if (arriveManual)
+        qCInfo(lcScan) << "结束: 打断手动回原监控，停止电机并恢复点动/人工操作";
+    else if (arriveActive)
+        qCInfo(lcScan) << "结束: 打断当前点位到位监控";
+    if (freeMotionActive)
+        qCInfo(lcScan) << "结束: 打断自由运动";
     stopScan=true;
     stopFreeMotion();
     arriveActive = false;
+    arriveManual = false;
+    ++homeMotionSeq;
 
     if(arriveTimer){
         arriveTimer->stop();
+        arriveTimer->deleteLater();
+        arriveTimer = nullptr;
     }
 
     scanCtrl->on_end();

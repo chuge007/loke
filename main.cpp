@@ -9,6 +9,7 @@
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QSysInfo>
+#include <QTimer>
 #include <cstdio>
 
 #include "locke_log.h"
@@ -18,6 +19,9 @@
 #include <QNetworkInterface>
 #include <QThread>
 #include <qt_windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 Q_LOGGING_CATEGORY(lcBus,  "locke.bus")
@@ -31,9 +35,23 @@ static const int kLogKeepDays = 30;
 // 全局日志文件与互斥锁
 static QFile g_logFile;
 static QMutex g_logMutex;
+// 批量刷盘：普通 DEBUG/INFO 先写缓冲，每隔 kLogFlushIntervalMs 或遇到 WARN/ERROR 才刷盘，
+// 避免逐行同步写入/刷盘把主线程时序拖出抖动；停扫诊断时也能及时把告警落盘。
+static const qint64 kLogFlushIntervalMs = 300;
+static qint64 g_lastFileFlushMs = 0;
+static bool g_stderrIsTty = false;
 
 // 本次运行标识（时间+PID），用于在同一天的追加日志里区分不同进程
 static QString g_sessionId;
+
+// 定时/退出时把日志文件缓冲刷到磁盘
+static void flushLogFile()
+{
+    QMutexLocker locker(&g_logMutex);
+    if (g_logFile.isOpen())
+        g_logFile.flush();
+    g_lastFileFlushMs = QDateTime::currentMSecsSinceEpoch();
+}
 
 // 自定义日志处理函数：同时输出到控制台和日志文件
 static void fileMessageHandler(QtMsgType type,
@@ -75,15 +93,25 @@ static void fileMessageHandler(QtMsgType type,
     // 控制台与日志文件统一 UTF-8，杜绝中文一半 GBK 一半 UTF-8 的乱码。
     // 先在 main() 里 SetConsoleOutputCP(CP_UTF8)，cmd/QtCreator 都能正常显示。
     const QByteArray utf8 = line.toUtf8();
-    fwrite(utf8.constData(), 1, static_cast<size_t>(utf8.size()), stderr);
-    fputc('\n', stderr);
-    fflush(stderr);
+    const bool important = (type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg);
+    // stderr 直接挂在控制台时只输出 WARN 以上，避免 DEBUG 逐行刷控制台拖慢主循环；
+    // 如果 stderr 被重定向（文件/IDE 捕获），则保留全部级别便于排查。
+    if (!g_stderrIsTty || important) {
+        fwrite(utf8.constData(), 1, static_cast<size_t>(utf8.size()), stderr);
+        fputc('\n', stderr);
+        if (important)
+            fflush(stderr);
+    }
 
     // 直接写字节，不经过 QTextStream 的本地编码转换
     if (g_logFile.isOpen()) {
         g_logFile.write(utf8);
         g_logFile.write("\n");
-        g_logFile.flush();
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (important || nowMs - g_lastFileFlushMs >= kLogFlushIntervalMs) {
+            g_logFile.flush();
+            g_lastFileFlushMs = nowMs;
+        }
     }
 
     if (type == QtFatalMsg)
@@ -92,8 +120,9 @@ static void fileMessageHandler(QtMsgType type,
 
 static void initFileLogger()
 {
-    // 日志目录：可执行文件目录/log
-    const QString logDirPath = QCoreApplication::applicationDirPath() + "/log";
+    // 日志目录：优先可写的程序目录/log；程序装在 Program Files 等只读位置时
+    // 自动落到当前用户的 %LOCALAPPDATA%/Locke/log，避免“拒绝访问”丢日志。
+    const QString logDirPath = lockeLog::dataRoot() + "/log";
     QDir logDir(logDirPath);
     if (!logDir.exists())
         logDir.mkpath(".");
@@ -110,6 +139,12 @@ static void initFileLogger()
     }
 
     g_logFile.setFileName(logDir.filePath(fileName));
+#ifdef Q_OS_WIN
+    g_stderrIsTty = _isatty(_fileno(stderr)) != 0;
+#else
+    g_stderrIsTty = isatty(fileno(stderr)) != 0;
+#endif
+    g_lastFileFlushMs = QDateTime::currentMSecsSinceEpoch();
     const bool opened = g_logFile.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text);
 
     qInstallMessageHandler(fileMessageHandler);
@@ -447,6 +482,17 @@ static void lockWifiOnStartup()
 }
 #endif
 
+// 每次点击“连接”前执行：把 WiFi 固定策略和网卡最高性能重新套用一遍，
+// 防止系统或操作员中途改回自动连接其它热点，或无线网卡电源模式被还原。
+void enforceWifiForGatewayConnect()
+{
+#ifdef Q_OS_WIN
+    lockWifiOnStartup();
+    enforceWifiPolicy();
+    enforceWifiPowerPerformance();
+#endif
+}
+
 int main(int argc, char *argv[])
 {
     // 现场排查断连需要逐帧/解析细节，默认打开 locke.*.debug；
@@ -466,6 +512,11 @@ int main(int argc, char *argv[])
 
     // 初始化文件日志（必须在 QApplication 之后，applicationDirPath 才有效）
     initFileLogger();
+    // 日志批量刷盘定时器：即使后面不再有新日志，也保证 300ms 内把已写的行落盘
+    QTimer logFlushTimer;
+    logFlushTimer.setInterval(static_cast<int>(kLogFlushIntervalMs));
+    QObject::connect(&logFlushTimer, &QTimer::timeout, []() { flushLogFile(); });
+    logFlushTimer.start();
 
     g_sessionId = QDateTime::currentDateTime().toString("yyyyMMdd-hhmmss-zzz")
                   + QString("-P%1").arg(QCoreApplication::applicationPid());
@@ -502,5 +553,6 @@ int main(int argc, char *argv[])
     }
     qInfo() << "==================== Locke 退出, 会话" << g_sessionId
             << "返回码" << exitCode << "====================";
+    flushLogFile();
     return exitCode;
 }

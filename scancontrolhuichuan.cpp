@@ -11,18 +11,35 @@
 #include <QCoreApplication>
 #include <QTcpSocket>
 #include <QNetworkProxy>
+#include <QNetworkInterface>
 #include <QElapsedTimer>
 #include <QProcess>
 
 namespace {
 // 调度节拍：10ms 检查一次，真正的发送节奏由下面的间隔控制
 constexpr int kTickMs          = 10;
-// 两帧之间至少留出的总线空闲时间，给网关转发和电机应答留余量。
+// 控制指令之间至少留出的总线空闲时间，给网关转发和电机应答留余量。
 // 9600bps 下 1 字节约 1.04ms：A4 命令 18 字节约 19ms，回显又 19ms，
 // 间隔必须大于 38ms，否则下一帧会和回显撞在总线上。
 constexpr int kBusGapMs        = 60;
-// 位置查询等待回包的超时；9600 下一问一答约 20ms，加网关缓冲留足 300ms
-constexpr int kPosReplyTimeout = 300;
+// 运动中位置查询(0x92)与上一帧的间隔：一问一答完成(或超时)后才发下一帧，
+// 这里只留很短的转向/网关缓冲间隔，用更高频查询抵消网络偶发丢帧。
+constexpr int kPollGapMs       = 20;
+// 控制指令写出后到下一帧位置查询之间的最小间隔(避开 485 回显/应答尾帧)，
+// 查询可以快，但不能贴在控制指令后面抢总线。
+constexpr int kCtrlToPollGapMs = 60;
+// 电机要求轮询频率 <= 1 kHz(1000 Hz)。位置查询一问一答结束才发下一帧，
+// 实际频率受网关往返约 80~95ms 限制(约 7~9Hz/轴)，远低于 1kHz；
+// 这里做编译期兜底，避免以后把间隔改小到违规。
+static_assert(kPollGapMs >= 2 && kBusGapMs >= 2, "位置轮询频率必须 <= 1kHz: 间隔不能小于 2ms");
+// 位置查询等待回包的超时：实测正常查询到首包约 75~95ms，取 220ms 留 2 倍余量，
+// 同时比原 300ms 更快释放总线重试，提高丢帧时拿到有效位置的机会。
+constexpr int kPosReplyTimeout = 220;
+// 等待位置回包期间若已收到字节(>=8)但静默这么久仍解析不出位置帧，
+// 说明回包帧头被改坏/无法恢复：提前结束本次等待并释放总线，提升坏回包时的轮询重试频率
+constexpr int kBadReplyQuietMs = 50;
+// 连接建立后的数据验证时间：这段时间内必须收到网关任何数据，否则判为无效连接
+constexpr int kConnVerifyMs = 3000;
 // 跳变过滤连续拒绝这么多次后，认为是真实位置变化，强制接受
 constexpr int kMaxJumpRejects  = 3;
 // 发送队列上限，防止断线期间无限堆积
@@ -33,19 +50,41 @@ constexpr int kStatIntervalMs  = 10000;
 constexpr int kStaleMs         = 2000;
 // 连续超时达到这个次数开始告警
 constexpr int kTimeoutWarnStreak = 3;
-// 空闲(没有运动指令)时的位置查询间隔：待机时把轮询降到 2Hz，减轻网关与 485 压力
-constexpr int kIdleGapMs          = 500;
+// 空闲(没有运动指令)时的位置查询间隔：待机时降低轮询频率，减轻网关与 485 压力
+constexpr int kIdleGapMs          = 300;
 // 运动指令发出后，这段时间内按“运动中”高频轮询
 constexpr int kActiveHoldMs       = 2500;
 // 运动指令刚发出后的静默窗口：先让驱动器启动，别立刻抢总线做位置查询
 constexpr int kCmdQuietMs         = 120;
-// 非运动轴的保底刷新间隔(心跳)，避免静止轴位置长时间不更新
-constexpr int kOtherAxisRefreshMs = 1000;
+// 非运动轴的保底刷新间隔(心跳)，避免静止轴位置长时间不更新；
+// 网络有丢帧时多给几次采样机会，减少步进轴切回运动时位置长时间陈旧。
+constexpr int kOtherAxisRefreshMs = 500;
 // 0x80 写出后要等这么久才拿回包重建坐标偏移：更早的在途回包还是旧坐标
 constexpr int kAnchorGuardMs = 250;
 // 位置回包的合理性上限：只拦明显离谱的解析错位，不是行程限制。
 // 实际行程由界面轴长决定，这里必须远大于任何可能的导轨长度。
 constexpr double kMaxPlausibleMm = 100000.0;
+
+// 设置零点前确认电机停稳：位置连续 400ms 无变化且回包新鲜才算停稳，4s 内确认不了就放弃
+constexpr qint64 kZeroStableMs       = 400;
+constexpr qint64 kZeroFreshMs        = 1800;
+constexpr qint64 kZeroWaitTimeoutMs  = 6000;
+// 结束停机后断使能前的停稳确认：两轴都要在结束后收到新回包，且连续 500ms 位置无变化，
+// 才允许发 0x80 记录当前可信坐标并重建 offset；5s 确认不到就暂不断使能，避免零点偏移。
+constexpr qint64 kStopSettleStableMs = 500;
+constexpr qint64 kStopSettleFreshMs  = 1200;
+constexpr qint64 kStopSettleTimeoutMs = 5000;
+constexpr double kStopSettleEpsMm    = 0.05;
+// 点动(0xA2 速度模式)堵转/碰撞保护：阈值与扫查防撞保持一致，避免误判
+constexpr qint64 kJogCollisionGraceMs          = 1500;
+constexpr qint64 kJogCollisionNoProgressMs     = 1500;
+constexpr qint64 kJogCollisionRecentFeedbackMs = 800;
+constexpr double kJogCollisionReboundMm        = 2.0;
+// 驱动器独立掉电/重启检测：
+//   - 电机使能且无运动指令时位置不可能自己突变超过 2mm(即为多圈计数清零/外力)；
+//   - 启动/重连后首帧与上次可信坐标不符超过 2mm，提示疑似驱动器断电重启。
+constexpr double kBaselineJumpAlarmMm = 2.0;
+constexpr qint64 kIdleJumpGuardMs     = 1200;
 
 // 把发出的帧翻译成可读文字，日志里直接看出发了什么、给哪个轴、目标多少
 QString describeFrame(const QByteArray& f)
@@ -145,6 +184,88 @@ bool resetWifiLink()
     const bool ok = c.waitForFinished(8000) && c.exitCode() == 0;
     qCInfo(lcBus) << "重置 Wi-Fi 结果:" << (ok ? "成功" : "失败");
     return ok;
+}
+
+// netsh/ping 输出可能是 UTF-8，也可能是本地 ANSI(GBK)，先按 UTF-8 解，出现替换符再退回本地编码
+QString decodeProcOutput(const QByteArray &raw)
+{
+    if (raw.isEmpty())
+        return QString();
+    const QString utf8 = QString::fromUtf8(raw);
+    if (!utf8.contains(QChar(QChar::ReplacementCharacter)))
+        return utf8;
+    return QString::fromLocal8Bit(raw);
+}
+
+// 把多行命令输出压成一行，去掉空行并限制总长度，避免诊断日志过长
+QString compactProcOutput(const QByteArray &raw, int maxLen = 1200)
+{
+    const QString out = decodeProcOutput(raw);
+    QStringList lines;
+    for (const QString &line : out.split(QLatin1Char('\n'))) {
+        const QString trimmed = line.trimmed();
+        if (!trimmed.isEmpty())
+            lines << trimmed;
+    }
+    return lines.join(QStringLiteral(" | ")).left(maxLen);
+}
+
+// 代理/VPN TUN 常用的 198.18.0.0/15 网段
+bool isProxyTunAddress(const QHostAddress &addr)
+{
+    bool ok = false;
+    const quint32 v = addr.toIPv4Address(&ok);
+    if (!ok)
+        return false;
+    return (v & 0xFFFE0000u) == 0xC6120000u;
+}
+
+// 校验本地地址与网关是否在同一正常局域网；返回空字符串表示通过，否则返回拒绝原因
+QString checkLocalNetwork(const QHostAddress &local, const QHostAddress &peer)
+{
+    if (isProxyTunAddress(local)) {
+        return QString::fromUtf8("本机地址 %1 属于代理/VPN TUN 网段(198.18.0.0/15)，连接会被代理接管")
+                .arg(local.toString());
+    }
+    bool lok = false, pok = false;
+    const quint32 lv = local.toIPv4Address(&lok);
+    const quint32 pv = peer.toIPv4Address(&pok);
+    if (lok && pok && ((lv >> 8) != (pv >> 8))) {
+        return QString::fromUtf8("本机地址 %1 与网关 %2 不在同一网段，Wi-Fi 可能未连上或流量走了代理/VPN")
+                .arg(local.toString()).arg(peer.toString());
+    }
+    return QString();
+}
+
+// 查询 WLAN 接口状态(connected/disconnected/...)，无无线网卡或查询失败返回空
+QString wlanInterfacesState()
+{
+    QProcess p;
+    p.start(QStringLiteral("netsh"), QStringList() << "wlan" << "show" << "interfaces");
+    if (!p.waitForStarted(1500) || !p.waitForFinished(3000)) {
+        p.kill();
+        return QString();
+    }
+    const QString out = decodeProcOutput(p.readAllStandardOutput());
+    const QString cnState = QString::fromUtf8("状态");
+    for (const QString &line : out.split(QLatin1Char('\n'))) {
+        const int colon = line.indexOf(QLatin1Char(':'));
+        if (colon < 0)
+            continue;
+        const QString key = line.left(colon).trimmed();
+        const QString val = line.mid(colon + 1).trimmed();
+        if (key.compare(QStringLiteral("State"), Qt::CaseInsensitive) == 0 || key == cnState)
+            return val;
+    }
+    return QString();
+}
+
+bool isWlanStateDisconnected(const QString &st)
+{
+    if (st.isEmpty())
+        return false;
+    return st.compare(QStringLiteral("disconnected"), Qt::CaseInsensitive) == 0
+            || st.contains(QString::fromUtf8("断开"));
 }
 }
 
@@ -361,11 +482,83 @@ void ScanControlHuiChuan::dispatchAxisMm(uint8_t axisId, double mm, bool strictA
     }
 
     // 之后的过滤、显示、对外信号统一用软件坐标（驱动器读数 + offset）
-    const double mmSw = mm + ((axisId == 2) ? posOffsetX : posOffsetY);
+    const double offsetMm = (axisId == 2) ? posOffsetX : posOffsetY;
+    double mmSw = mm + offsetMm;
 
     double& lastMm   = (axisId == 2) ? lastXmm : lastYmm;
     bool&   hasLast  = (axisId == 2) ? hasLastX : hasLastY;
     int&    rejCount = (axisId == 2) ? rejectCountX : rejectCountY;
+
+    bool&   startupCheck = (axisId == 2) ? startupBaselineCheckX : startupBaselineCheckY;
+    bool&   memValidRef  = (axisId == 2) ? absMemValidX : absMemValidY;
+    double& memRef       = (axisId == 2) ? absMemX : absMemY;
+    double& savedSwRef   = (axisId == 2) ? savedSwX : savedSwY;
+    bool&   pendingRef   = (axisId == 2) ? anchorPendingX : anchorPendingY;
+    double& offsetRef    = (axisId == 2) ? posOffsetX : posOffsetY;
+
+    // 启动/重连后的首帧与上次可信坐标比对：驱动器若在程序外断电重启，
+    // 多圈计数清零会让“读数+旧offset”明显偏离记忆坐标(>2mm)。
+    // 仅当上次落盘时该轴确认静止才按记忆坐标重新锚定；上次仍在运动(被强杀)时
+    // 位置可能确实在变化，只告警不改写坐标，提示操作员核对后重新设置零点。
+    if (!hasLast && startupCheck) {
+        startupCheck = false;
+        const bool wasIdle = (axisId == 2) ? savedIdleX : savedIdleY;
+        if (memValidRef && qAbs(mmSw - memRef) > kBaselineJumpAlarmMm) {
+            if (wasIdle) {
+                qCCritical(lcPos) << axisName << "轴启动位置与记忆坐标不符:" << mmSw << "mm vs 记忆"
+                                  << memRef << "mm (差" << (mmSw - memRef)
+                                  << "mm, 驱动器读数" << mm << ")，疑似驱动器断电重启/多圈计数清零；"
+                                  << "已按上次静止时的记忆坐标" << memRef << "mm 重新对齐，"
+                                  << "请核对机械位置并重新设置零点";
+                savedSwRef = memRef;
+                pendingRef = true;
+                sinceMotorOff.restart();
+                anchorPositionReference(axisId, mm);
+                mmSw = mm + offsetRef;
+            } else {
+                qCCritical(lcPos) << axisName << "轴启动位置与记忆坐标不符:" << mmSw << "mm vs 记忆"
+                                  << memRef << "mm (差" << (mmSw - memRef)
+                                  << "mm, 驱动器读数" << mm << ")，上次退出时轴可能在运动中，"
+                                  << "也可能是驱动器断电重启/多圈计数清零或停机期间被移动；"
+                                  << "未自动改写坐标，请核对实际位置并重新设置零点";
+            }
+        }
+    }
+
+    // 运行中驱动器独立掉电/重启检测：
+    // 电机使能、没有位置目标且空闲(无运动指令、无位置变化)时，位置不可能自己突变 >2mm，
+    // 一旦出现就是多圈计数丢失或受到外力；按突变前的可信软件坐标重新锚定，
+    // 保证后续 0xA4 相对位移仍然正确，同时提示重新设置零点。
+    // 但必须排除“刚发停止/断使能/设零后的减速滑行”：
+    //   1) 停止后第一帧只做坐标重新同步，不参与突变判定；
+    //   2) 停止后 kIdleJumpGuardMs 内不判定(期间可能仍在滑行)；
+    //   3) 等停稳/设零等流程期间不判定。
+    bool skipIdleJump = false;
+    if (!axisStopSettled[axisId]) {
+        axisStopSettled[axisId] = true;
+        skipIdleJump = true;
+    }
+    const bool axisEnabled = (axisId == 2) ? !motorOffX : !motorOffY;
+    const bool stopCooldown = sinceAxisStop[axisId].isValid()
+            && sinceAxisStop[axisId].elapsed() < kIdleJumpGuardMs;
+    const bool axisIdle = !skipIdleJump
+            && !stopSettleActive && !zeroWaitActive
+            && !stopCooldown
+            && !axisHasTarget[axisId]
+            && (!sinceAxisCmd[axisId].isValid() || sinceAxisCmd[axisId].elapsed() > kIdleJumpGuardMs)
+            && (!sinceAxisMove[axisId].isValid() || sinceAxisMove[axisId].elapsed() > kIdleJumpGuardMs);
+    if (hasLast && axisEnabled && axisIdle && qAbs(mmSw - lastMm) > kBaselineJumpAlarmMm) {
+        qCCritical(lcPos) << axisName << "轴在无运动指令时位置突变:" << lastMm << "->" << mmSw
+                          << "mm (驱动器读数" << mm << ")，疑似驱动器掉电重启/多圈计数丢失或受外力推动；"
+                          << "已按突变前坐标" << lastMm << "mm 重新对齐，请核对机械位置并重新设置零点";
+        savedSwRef = lastMm;
+        memRef = lastMm;
+        memValidRef = true;
+        pendingRef = true;
+        sinceMotorOff.restart();
+        anchorPositionReference(axisId, mm);
+        mmSw = mm + offsetRef;
+    }
 
     // 跳变过滤：strict 帧放宽到 500mm；滑窗兜底维持 100mm。
     // 连续被拒 kMaxJumpRejects 次视为真实变化，强制接受，避免该轴永久不刷新。
@@ -377,8 +570,10 @@ void ScanControlHuiChuan::dispatchAxisMm(uint8_t axisId, double mm, bool strictA
                              << "第" << rejCount << "次" << "strict:" << strictAxis;
             return;
         }
-        qCWarning(lcPos) << axisName << "轴连续" << rejCount << "次跳变，按真实位置接受:"
-                         << mmSw << "上次:" << lastMm;
+        qCCritical(lcPos) << axisName << "轴连续" << rejCount << "次位置大幅跳变，按真实位置接受:"
+                          << mmSw << "上次:" << lastMm
+                          << "；若电机未执行运动或与目标明显不符，可能是驱动器断电重启/多圈清零，"
+                          << "请核对并重新设置零点";
     }
     // "0 噪声"过滤：仅在不可信的滑窗匹配时启用
     if (!strictAxis && hasLast && qAbs(lastMm) > 2.0 && qAbs(mmSw) < 0.001) {
@@ -390,12 +585,27 @@ void ScanControlHuiChuan::dispatchAxisMm(uint8_t axisId, double mm, bool strictA
     qCDebug(lcPos) << axisName << "轴位置更新:" << mmSw << "mm"
                    << "(驱动器读数" << mm << ", strict:" << strictAxis
                    << ", 上次:" << (hasLast ? lastMm : 0) << ")";
+    // 长行程中只要主动轴位置还在明显变化，就持续刷新“运动中”判定：
+    // 按轴分别记录，回原等两轴同时运动时两轴都能保持高频轮询。
+    const bool movedEnough = !hasLast || qAbs(mmSw - lastMm) > 0.05;
+    if (axisId == 1 || axisId == 2) {
+        if (movedEnough)
+            sinceAxisMove[axisId].restart();
+        // 位置模式目标已到达(0.5mm 内)：结束该轴的高频轮询状态
+        if (axisHasTarget[axisId] && qAbs(mmSw - axisTargetSwMm[axisId]) <= 0.5)
+            axisHasTarget[axisId] = false;
+    }
     rejCount = 0;
     lastMm = mmSw;
     hasLast = true;
     stat.sinceUpdate.restart();
-    if (axisId == 2) emit positionChangex(mmSw);
-    else             emit positionChangey(mmSw);
+    if (axisId == 2) {
+        ++posUpdateSeqX;
+        emit positionChangex(mmSw);
+    } else {
+        ++posUpdateSeqY;
+        emit positionChangey(mmSw);
+    }
 }
 
 
@@ -467,15 +677,22 @@ void ScanControlHuiChuan::parseAngleByChecksum()
         int consumed = tryAt(i, layer);
         if (consumed > 0) {
             // 按命中层级计数：透明网关下 L1 应占 100%，L2/L3 一旦出现就是字节流被改写
-            if (layer == 1)      ++statParseL1;
-            else if (layer == 2) ++statParseL2;
-            else if (layer == 3) ++statParseL3;
-            qCDebug(lcBus) << "位置回包命中 L" << layer << "偏移" << i
-                           << "帧:" << rxBuffer.mid(i, consumed).toHex(' ').toUpper();
-            if (i > 0) {
-                statJunkBytes += i;
-                qCDebug(lcBus) << "跳过非位置字节" << i << ":" << rxBuffer.left(i).toHex(' ').toUpper();
+            if (layer == 1) {
+                ++statParseL1;
+                ++cumParseL1;
+            } else if (layer == 2) {
+                ++statParseL2;
+                ++cumParseL2;
+            } else if (layer == 3) {
+                ++statParseL3;
+                ++cumParseL3;
+                if (i > statL3OffsetMax)
+                    statL3OffsetMax = i;
             }
+            // 正常帧不再逐帧打印"命中 Lx/偏移"和"跳过非位置字节"，
+            // 统计看每 10 秒汇总，原始样本只在异常/停扫诊断时输出。
+            if (i > 0)
+                statJunkBytes += i;
             rxBuffer.remove(0, i + consumed);
             i = 0;
             continue;
@@ -518,6 +735,10 @@ ScanControlHuiChuan::~ScanControlHuiChuan()
     if (timer) timer->stop();
     if (reconnectTimer) reconnectTimer->stop();
     if (connectTimeoutTimer) connectTimeoutTimer->stop();
+    if (connVerifyTimer) connVerifyTimer->stop();
+    if (positionSaveTimer) positionSaveTimer->stop();
+    if (zeroWaitTimer) zeroWaitTimer->stop();
+    zeroWaitActive = false;
 
     // 程序退出前断使能，避免电机一直锁住、现场无法手推。
     // releaseMotorsDirect 内部会等数据真正写进内核，不能写完立刻 abort。
@@ -551,6 +772,11 @@ ScanControlHuiChuan::~ScanControlHuiChuan()
         delete reconnectTimer;
         reconnectTimer = nullptr;
     }
+    if (connVerifyTimer) {
+        connVerifyTimer->stop();
+        delete connVerifyTimer;
+        connVerifyTimer = nullptr;
+    }
     if (timer) {
         timer->stop();
         delete timer;
@@ -568,7 +794,10 @@ void ScanControlHuiChuan::on_connectBtn_clicked()
         reconnectTimer->stop();
     if (connectTimeoutTimer)
         connectTimeoutTimer->stop();
+    if (connVerifyTimer)
+        connVerifyTimer->stop();
     reconnectAttempts = 0;
+    lastWifiResetAttempt = -1;
 
     // 只连接一次 socket 信号，防止每次点击"连接"都重复 connect 导致回调多次触发
     if (!isSocketSignalConnected) {
@@ -590,29 +819,58 @@ void ScanControlHuiChuan::on_connectBtn_clicked()
                 reconnectTimer->stop();
             if (connectTimeoutTimer)
                 connectTimeoutTimer->stop();
+            if (connVerifyTimer)
+                connVerifyTimer->stop();
+            // 本地地址/网段校验：若本机是代理/VPN TUN(198.18.0.0/15) 或与网关不同网段，
+            // TCP 可能只是“假连接”，直接判失败并断开(随后计入自动重连失败次数)
+            const QString rejectReason = checkLocalNetwork(tcpSocket->localAddress(),
+                                                           tcpSocket->peerAddress());
+            if (!rejectReason.isEmpty()) {
+                connectionRejected = true;
+                connValidated = false;
+                qCCritical(lcBus) << "连接校验失败:" << rejectReason
+                                  << "网关" << PlcIP << PlcPort
+                                  << "本地" << tcpSocket->localAddress().toString() << tcpSocket->localPort()
+                                  << "对端" << tcpSocket->peerAddress().toString() << tcpSocket->peerPort()
+                                  << "WLAN状态" << wlanInterfacesState()
+                                  << "请关闭代理/VPN TUN 或先连上网关所在 Wi-Fi";
+                tcpSocket->abort();
+                return;
+            }
             const int attempts = reconnectAttempts;
-            reconnectAttempts = 0;
-            lastWifiResetAttempt = -1;
-            qCInfo(lcBus) << "网关已连接" << PlcIP << PlcPort
+            connValidated = false;
+            qCInfo(lcBus) << "网关 TCP 已建立" << PlcIP << PlcPort
                           << "本地" << tcpSocket->localAddress().toString() << tcpSocket->localPort()
                           << "对端" << tcpSocket->peerAddress().toString() << tcpSocket->peerPort()
-                          << (attempts > 0 ? QString("(自动重连第%1次成功)").arg(attempts) : QString());
+                          << (attempts > 0 ? QString("(自动重连第%1次，等待数据验证)").arg(attempts)
+                                           : QString::fromUtf8("(等待数据验证)"));
             userDisconnect = false;
             resetBusState();
             emit tcpStateChange(true);
+            if (connVerifyTimer)
+                connVerifyTimer->start();
         });
 
         // 断开连接：把连接保持时长、错误、在途查询、最后位置时间一次性记全
         connect(tcpSocket, &QTcpSocket::disconnected, this, [this]{
             if (connectTimeoutTimer)
                 connectTimeoutTimer->stop();
+            if (connVerifyTimer)
+                connVerifyTimer->stop();
             const bool wasUserDisconnect = userDisconnect;
+            const bool wasRejected = connectionRejected;
+            connectionRejected = false;
+            connValidated = false;
             const qint64 heldMs = connectedSince.isValid() ? connectedSince.elapsed() : -1;
             const qint64 xAge = statX.sinceUpdate.isValid() ? statX.sinceUpdate.elapsed() : -1;
             const qint64 yAge = statY.sinceUpdate.isValid() ? statY.sinceUpdate.elapsed() : -1;
             if (wasUserDisconnect) {
                 qCInfo(lcBus) << "网关已断开(操作员主动断开)" << PlcIP << PlcPort
                               << "连接保持" << heldMs << "ms";
+            } else if (wasRejected) {
+                qCWarning(lcBus) << "无效连接已断开(本地地址异常或重连后无数据，不计为正常连接)"
+                                 << PlcIP << PlcPort << "连接保持" << heldMs << "ms"
+                                 << "WLAN状态" << wlanInterfacesState();
             } else {
                 qCCritical(lcBus) << "网关连接意外断开" << PlcIP << PlcPort
                                   << "连接保持" << heldMs << "ms"
@@ -622,13 +880,14 @@ void ScanControlHuiChuan::on_connectBtn_clicked()
                                   << "在途位置查询" << (waitingPosReply ? (lastQueriedAxisId == 2 ? "X" : "Y") : "无")
                                   << "等待" << posReplyWait.elapsed() << "ms"
                                   << "最后位置 X" << xAge << "ms前/Y" << yAge << "ms前"
+                                  << "WLAN状态" << wlanInterfacesState()
                                   << "电机仍保持使能(0x80 已无法送达)，需手推请重连后按结束或重启网关";
             }
             userDisconnect = false;
             resetBusState();
             emit tcpStateChange(false);
             if (!wasUserDisconnect)
-                scheduleReconnect("意外断开");
+                scheduleReconnect(wasRejected ? "连接验证失败" : "意外断开");
         });
 
         // socket 状态每次变化都记一笔，断连前后能还原完整过程
@@ -683,11 +942,38 @@ void ScanControlHuiChuan::on_connectBtn_clicked()
         // (parseAngleByChecksum 内部按 92 ID 08 / 08 DA(D9) 锚点)，其它字节做溢出保护。
         connect(tcpSocket, &QTcpSocket::readyRead, this, [this]() {
             const QByteArray chunk = tcpSocket->readAll();
-            qCDebug(lcBus) << "RX" << chunk.size() << "字节, 缓冲"
-                           << rxBuffer.size() + chunk.size()
-                           << "hex:" << chunk.toHex(' ').toUpper();
+            sinceLastRxBytes.restart();
+            lastRxSample = chunk.left(32);
+            // 连接有效性确认：TCP 建立后收到网关任何数据(哪怕坏帧)即认为链路通了
+            if (!connValidated && !chunk.isEmpty()) {
+                connValidated = true;
+                if (connVerifyTimer)
+                    connVerifyTimer->stop();
+                reconnectAttempts = 0;
+                lastWifiResetAttempt = -1;
+                qCInfo(lcBus) << "连接验证通过: 已收到网关数据" << chunk.size()
+                              << "字节，重连计数清零";
+            }
+            const bool wasWaitingReply = waitingPosReply;
+            // 记录本次查询的首包延迟(网络波动指标)：查询发出 → 第一次收到任何字节
+            if (waitingPosReply && !replyRxCaptured) {
+                replyRxCaptured = true;
+                recentReplyLatencies.append(posReplyWait.elapsed());
+                while (recentReplyLatencies.size() > 16)
+                    recentReplyLatencies.removeFirst();
+            }
+            const qint64 parsedBefore = cumParseL1 + cumParseL2 + cumParseL3;
             rxBuffer.append(chunk);
             parseAngleByChecksum();
+            const qint64 parsedAfter = cumParseL1 + cumParseL2 + cumParseL3;
+            // 正常解析成功的回包不再逐帧打原始 hex/命中/跳过日志；
+            // 正在等位置回包却一个位置帧都解析不出时，只记录坏帧样本，
+            // 原始样本统一由随后的"查询超时/提前释放"日志输出一条，避免同一坏帧打两行。
+            if (wasWaitingReply && parsedAfter == parsedBefore && chunk.size() >= 8) {
+                recentRxSamples.append(chunk.left(24));
+                while (recentRxSamples.size() > 3)
+                    recentRxSamples.removeFirst();
+            }
             // 解析完后还很大说明全是非位置帧的 ACK，丢掉防膨胀
             if (rxBuffer.size() > 256) {
                 qCWarning(lcBus) << "接收缓冲仍有" << rxBuffer.size()
@@ -712,6 +998,8 @@ void ScanControlHuiChuan::on_connectBtn_clicked()
             return;
         }
         userDisconnect = true;
+        if (connVerifyTimer)
+            connVerifyTimer->stop();
         qCInfo(lcBus) << "操作员主动断开网关" << PlcIP << PlcPort
                       << "连接保持" << (connectedSince.isValid() ? connectedSince.elapsed() : -1) << "ms";
         // 先让 0x80 断使能发出去（2 帧，留 400ms），再真正断开；
@@ -737,6 +1025,8 @@ void ScanControlHuiChuan::on_connectBtn_clicked()
         }
 
         userDisconnect = false;
+        connectionRejected = false;
+        connValidated = false;
         QElapsedTimer connectElapsed;
         connectElapsed.start();
         qCInfo(lcBus) << "发起网关 TCP 连接" << PlcIP << PlcPort;
@@ -744,7 +1034,10 @@ void ScanControlHuiChuan::on_connectBtn_clicked()
         tcpSocket->connectToHost(PlcIP, PlcPort);
 
         if (tcpSocket->waitForConnected(3000)) { // 等待最多3秒
-            qCInfo(lcBus) << "网关连接建立耗时" << connectElapsed.elapsed() << "ms";
+            if (tcpSocket->state() == QAbstractSocket::ConnectedState)
+                qCInfo(lcBus) << "网关连接建立耗时" << connectElapsed.elapsed() << "ms";
+            else
+                qCWarning(lcBus) << "TCP 连接建立但被本地地址/网络校验主动断开，已转入自动重连";
         } else {
             qCCritical(lcBus) << "网关连接失败(3s 超时)" << PlcIP << PlcPort
                               << "错误代码" << static_cast<int>(tcpSocket->error())
@@ -762,13 +1055,51 @@ void ScanControlHuiChuan::on_connectBtn_clicked()
 }
 
 
+void ScanControlHuiChuan::cancelZeroWait(const char* reason)
+{
+    if (!zeroWaitActive)
+        return;
+    zeroWaitActive = false;
+    if (zeroWaitTimer)
+        zeroWaitTimer->stop();
+    qCInfo(lcBus) << "设置零点等待已取消(" << reason << ")";
+}
+
 void ScanControlHuiChuan::on_setOriginBtn_clicked()
 {
     if (!tcpSocket || tcpSocket->state() != QAbstractSocket::ConnectedState) {
         qCWarning(lcBus) << "设置零点失败: 网关未连接";
         return;
     }
+    if (zeroWaitActive) {
+        qCInfo(lcBus) << "设置零点: 正在等待电机停稳，忽略重复点击";
+        return;
+    }
+    // 取消“结束扫查”后尚未到期的延迟 0x80 断使能：
+    // 否则它可能在 0x19/0x76 设零序列之后才写出，清掉多圈计数/把电机断使能
+    ++motionCommandSeq;
 
+    // 先确认电机停稳：点结束后电机可能仍在减速滑行，立即发 0x19 会把滑行位置写成零点。
+    // 等待期间保持位置轮询，位置连续无变化且回包新鲜后才真正执行设零序列。
+    zeroWaitActive = true;
+    zeroWaitElapsed.start();
+    zeroStableSince.start();
+    zeroRefX = lastXmm;
+    zeroRefY = lastYmm;
+    zeroClickSeqX = posUpdateSeqX;
+    zeroClickSeqY = posUpdateSeqY;
+    qCInfo(lcBus) << "设置零点: 等待电机停稳确认 当前位置 X =" << lastXmm << "Y =" << lastYmm
+                  << "(电机坐标 mm) X反馈"
+                  << (statX.sinceUpdate.isValid() ? statX.sinceUpdate.elapsed() : -1)
+                  << "ms Y反馈"
+                  << (statY.sinceUpdate.isValid() ? statY.sinceUpdate.elapsed() : -1) << "ms";
+    if (zeroWaitTimer)
+        zeroWaitTimer->start();
+}
+
+// 确认电机已经停稳后再执行真正的设零序列(0x19 写入零点 + 0x76 重启生效)
+void ScanControlHuiChuan::executeZeroSequence()
+{
     qCInfo(lcBus) << "开始设零序列: 设零前位置 X =" << lastXmm << "Y =" << lastYmm << "(电机坐标 mm)";
 
     // 设零期间暂停位置轮询，避免 0x19/0x76 序列被 0x92 查询打断。
@@ -797,6 +1128,9 @@ void ScanControlHuiChuan::on_setOriginBtn_clicked()
     posOffsetX = 0; posOffsetY = 0;
     savedSwX = 0;   savedSwY = 0;
     anchorPendingX = false; anchorPendingY = false;
+    startupBaselineCheckX = false;
+    startupBaselineCheckY = false;
+    clearPendingMotions("设置零点");
     absMemX = 0;    absMemY = 0;
     absMemValidX = true; absMemValidY = true;
     savePositionMemory();
@@ -909,14 +1243,16 @@ bool ScanControlHuiChuan::jogAllowed(const char* action)
 
 void ScanControlHuiChuan::init()
 {
-    settings = new QSettings("./scan_setting.ini", QSettings::IniFormat);
+    // 位置记忆随数据根目录走：程序目录可写时仍在程序目录，安装到只读目录时落到用户目录
+    settings = new QSettings(lockeLog::dataRoot() + "/scan_setting.ini", QSettings::IniFormat);
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0) && QT_CONFIG(textcodec)
     // Qt5 的 INI 默认按本地 8 位编码读写，中文区域名会乱码/匹配不上
     settings->setIniCodec("UTF-8");
 #endif
     // 上次退出发过 0x80，驱动器多圈基准已丢，载入软件记忆供 0x95 写回
     loadPositionMemory();
-    qCInfo(lcBus) << "汇川控制器初始化: 调度节拍" << kTickMs << "ms, 帧间隔" << kBusGapMs
+    qCInfo(lcBus) << "汇川控制器初始化: 调度节拍" << kTickMs << "ms, 控制帧间隔" << kBusGapMs
+                  << "ms, 运动查询间隔" << kPollGapMs << "ms, 控制后查询间隔" << kCtrlToPollGapMs
                   << "ms, 空闲间隔" << kIdleGapMs << "ms, 位置回包超时" << kPosReplyTimeout
                   << "ms, 队列上限" << kMaxTxQueue;
 
@@ -954,11 +1290,142 @@ void ScanControlHuiChuan::init()
         scheduleReconnect("连接超时");
     });
 
+    // 连接建立后的数据验证：kConnVerifyMs 内没收到网关任何数据就判定为无效连接
+    // (例如被代理/VPN TUN 接管：TCP 1ms 就连上，但永远没有数据回来了)
+    connVerifyTimer = new QTimer(this);
+    connVerifyTimer->setSingleShot(true);
+    connVerifyTimer->setInterval(kConnVerifyMs);
+    connect(connVerifyTimer, &QTimer::timeout, this, [this]{
+        if (!tcpSocket || userDisconnect || connValidated)
+            return;
+        if (tcpSocket->state() != QAbstractSocket::ConnectedState)
+            return;
+        connectionRejected = true;
+        qCWarning(lcBus) << "连接验证失败: TCP 建立后" << kConnVerifyMs
+                         << "ms 内未收到网关任何数据(RX 0字节)，判定连接无效，主动断开并计入重连失败"
+                         << "本地" << tcpSocket->localAddress().toString()
+                         << "目标" << PlcIP << PlcPort
+                         << "WLAN状态" << wlanInterfacesState()
+                         << "请检查 Wi-Fi 是否断开、是否被代理/VPN(TUN)接管";
+        tcpSocket->abort();
+    });
+
+    // 可信坐标每秒落盘一次（位置变化超过 0.005mm 才写盘），
+    // 避免程序被强杀/电脑断电后位置记忆过期导致下次启动对齐到旧坐标。
+    positionSaveTimer = new QTimer(this);
+    positionSaveTimer->setInterval(1000);
+    connect(positionSaveTimer, &QTimer::timeout, this, [this]{
+        bool changed = false;
+        if (hasLastX && !anchorPendingX && qAbs(lastXmm - absMemX) > 0.005) {
+            absMemX = lastXmm;
+            absMemValidX = true;
+            changed = true;
+        }
+        if (hasLastY && !anchorPendingY && qAbs(lastYmm - absMemY) > 0.005) {
+            absMemY = lastYmm;
+            absMemValidY = true;
+            changed = true;
+        }
+        // 静止状态变化也要落盘：用于下次启动判断“位置不符”是否可按记忆坐标重新锚定。
+        // 尚未收到过位置(hasLast=false)不动这个标记，避免把上次保存的静止状态覆盖掉。
+        if (hasLastX) {
+            const bool idleNowX = !isAxisMotionActive(2);
+            if (idleNowX != savedIdleX) {
+                savedIdleX = idleNowX;
+                changed = true;
+            }
+        }
+        if (hasLastY) {
+            const bool idleNowY = !isAxisMotionActive(1);
+            if (idleNowY != savedIdleY) {
+                savedIdleY = idleNowY;
+                changed = true;
+            }
+        }
+        if (changed)
+            savePositionMemory();
+    });
+    positionSaveTimer->start();
+
+    // 设置零点前的停稳确认节拍：轮询保持运行，观察位置是否连续无变化
+    zeroWaitTimer = new QTimer(this);
+    zeroWaitTimer->setInterval(100);
+    connect(zeroWaitTimer, &QTimer::timeout, this, [this]{
+        if (!zeroWaitActive) {
+            zeroWaitTimer->stop();
+            return;
+        }
+        if (!tcpSocket || tcpSocket->state() != QAbstractSocket::ConnectedState) {
+            cancelZeroWait("网关断开");
+            return;
+        }
+        const qint64 xAge = (hasLastX && statX.sinceUpdate.isValid()) ? statX.sinceUpdate.elapsed() : -1;
+        const qint64 yAge = (hasLastY && statY.sinceUpdate.isValid()) ? statY.sinceUpdate.elapsed() : -1;
+        // 必须看到两轴都出现了“点击设零之后”的新位置回包，不能只凭点击前的旧值判断已经停稳
+        const bool xSeenAfterClick = posUpdateSeqX > zeroClickSeqX;
+        const bool ySeenAfterClick = posUpdateSeqY > zeroClickSeqY;
+        const bool fresh = xAge >= 0 && xAge <= kZeroFreshMs
+                && yAge >= 0 && yAge <= kZeroFreshMs
+                && xSeenAfterClick && ySeenAfterClick;
+        if (!fresh) {
+            // 没有新鲜位置回包无法确认是否停稳：以当前值重新开始稳定计时
+            zeroRefX = lastXmm;
+            zeroRefY = lastYmm;
+            zeroStableSince.restart();
+        } else if (qAbs(lastXmm - zeroRefX) > 0.05 || qAbs(lastYmm - zeroRefY) > 0.05) {
+            // 仍在移动/减速滑行：更新参考位置并重新计时
+            zeroRefX = lastXmm;
+            zeroRefY = lastYmm;
+            zeroStableSince.restart();
+        }
+        if (fresh && zeroStableSince.elapsed() >= kZeroStableMs) {
+            qCInfo(lcBus) << "设置零点: 已确认电机停稳 X=" << lastXmm << "mm Y=" << lastYmm
+                          << "mm 连续" << zeroStableSince.elapsed() << "ms 无变化"
+                          << "共等待" << zeroWaitElapsed.elapsed() << "ms";
+            zeroWaitTimer->stop();
+            zeroWaitActive = false;
+            executeZeroSequence();
+            return;
+        }
+        if (zeroWaitElapsed.elapsed() >= kZeroWaitTimeoutMs) {
+            qCCritical(lcBus) << "设置零点取消: 等待电机停稳超时" << kZeroWaitTimeoutMs
+                              << "ms，位置仍不稳定或回包异常 X=" << lastXmm << "mm Y=" << lastYmm
+                              << "mm X反馈" << xAge << "ms Y反馈" << yAge
+                              << "ms，请等待电机完全停稳后重试";
+            zeroWaitTimer->stop();
+            zeroWaitActive = false;
+        }
+    });
+
     timer->start();
     tcpSocket=new QTcpSocket(this);
 
 }
 
+
+
+// “运动中”判定：按轴独立判断，任一轴处于运动中就算运动状态。
+// 单轴：位置模式目标还没到(全程高频)、或运动指令后 kActiveHoldMs 窗口内、或位置仍在变化。
+// 这样两轴同时运动（回原/第一点/自由运动）时不会把其中一轴降成心跳轮询。
+bool ScanControlHuiChuan::isAxisMotionActive(quint8 axisId) const
+{
+    if (axisId != 1 && axisId != 2)
+        return false;
+    if (axisHasTarget[axisId])
+        return true;
+    if (sinceAxisCmd[axisId].isValid() && sinceAxisCmd[axisId].elapsed() < kActiveHoldMs)
+        return true;
+    return sinceAxisMove[axisId].isValid() && sinceAxisMove[axisId].elapsed() < kActiveHoldMs;
+}
+
+bool ScanControlHuiChuan::isMotionActive() const
+{
+    // 结束停机等位置停稳、设零等位置停稳期间保持高频轮询，
+    // 尽快拿到停稳后的新位置回包，避免用旧坐标做基准对齐。
+    if (stopSettleActive || zeroWaitActive)
+        return true;
+    return isAxisMotionActive(1) || isAxisMotionActive(2);
+}
 
 
 void ScanControlHuiChuan::performTasks()
@@ -981,30 +1448,65 @@ void ScanControlHuiChuan::performTasks()
 
     // 点动状态变化只会把速度帧入队，不直接写 socket
     perfromJogTasks();
+    checkJogCollision();
+    checkStopSettle();
 
-    // 位置查询在途：等回包，超时则放弃本次（下一次查另一轴）
+    // 位置查询在途：等回包；超时或“收到坏回包且静默50ms仍解析不出”则结束本次等待
     if (waitingPosReply) {
-        if (posReplyWait.elapsed() < kPosReplyTimeout) {
+        const qint64 waitedMs = posReplyWait.elapsed();
+        const bool rxDuringWait = sinceLastRxBytes.isValid()
+                && sinceLastRxBytes.elapsed() <= waitedMs;
+        const bool timedOut = waitedMs >= kPosReplyTimeout;
+        // 坏回包提前释放总线：已收到字节(>=8)且距最后一次 RX 已静默 kBadReplyQuietMs，
+        // 期间仍没有解析出任何位置帧 → 判定本帧不可恢复，不再干等满 300ms 超时
+        const bool earlyBad = !timedOut && rxDuringWait
+                && waitedMs >= kBadReplyQuietMs
+                && sinceLastRxBytes.elapsed() >= kBadReplyQuietMs
+                && lastRxSample.size() >= 8;
+        if (!timedOut && !earlyBad) {
             return;
         }
         AxisStats& stat = axisStat(lastQueriedAxisId);
         stat.timeouts++;
         stat.timeoutStreak++;
-        const char* axisName = (lastQueriedAxisId == 2) ? "X" : "Y";
-        if (stat.timeoutStreak == kTimeoutWarnStreak || stat.timeoutStreak % 25 == 0) {
-            qCWarning(lcBus) << axisName << "轴位置查询连续超时" << stat.timeoutStreak << "次"
-                             << "(每次" << kPosReplyTimeout << "ms)，检查该轴电机供电/485 接线/网关";
+        // 等待期间是否收到过 TCP 字节：
+        //   收到却解析不出来 → 疑似回包被网关改坏；完全没收到 → 无回包
+        const bool hadRxBytes = rxDuringWait;
+        if (hadRxBytes) {
+            stat.badReplies++;
+            stat.cumBadReplies++;
         } else {
-            qCDebug(lcBus) << axisName << "轴位置查询超时";
+            stat.noReply++;
+            stat.cumNoReply++;
+        }
+        const char* axisName = (lastQueriedAxisId == 2) ? "X" : "Y";
+        const QString rxHint = hadRxBytes
+                ? QString::fromUtf8("期间收到但解析失败 RX样本:%1 (已静默%2ms%3)")
+                      .arg(QString::fromLatin1(lastRxSample.toHex(' ').toUpper()))
+                      .arg(sinceLastRxBytes.elapsed())
+                      .arg(earlyBad ? QString::fromUtf8("，提前释放总线") : QString())
+                : QString::fromUtf8("期间未收到任何字节");
+        if (stat.timeoutStreak >= kTimeoutWarnStreak && !stat.timeoutWarned) {
+            // 每个 10 秒窗口每轴最多告警一次，避免连续坏帧时刷屏（统计行仍每窗口输出）
+            stat.timeoutWarned = true;
+            qCWarning(lcBus) << axisName << "轴位置查询连续超时" << stat.timeoutStreak << "次"
+                             << "(单次等待上限" << kPosReplyTimeout << "ms, 坏回包静默"
+                             << kBadReplyQuietMs << "ms 提前释放)，检查该轴电机供电/485 接线/网关"
+                             << "本次等待" << waitedMs << "ms" << rxHint;
+        } else {
+            qCDebug(lcBus) << axisName << "轴位置查询超时"
+                           << (earlyBad ? QString::fromUtf8("(坏回包静默提前释放)")
+                                        : QString("(%1ms超时)").arg(kPosReplyTimeout))
+                           << "等待" << waitedMs << "ms" << rxHint;
         }
         waitingPosReply = false;
         missedPosReplyCount++;
         busIdle.restart();
     }
 
-    // 2.5s 内有运动指令视为“运动中”：高频轮询；否则降频到 2Hz
-    const bool motionActive = sinceMotionCmd.isValid()
-            && sinceMotionCmd.elapsed() < kActiveHoldMs;
+    // 2.5s 内有运动指令视为“运动中”：高频轮询；否则降频到 2Hz。
+    // 长行程超过 2.5s 后，只要主动轴位置还在变化，仍继续保持“运动中”。
+    const bool motionActive = isMotionActive();
 
     // 控制指令优先，指令之间的间隔始终用较短的 kBusGapMs
     if (!txQueue.isEmpty()) {
@@ -1019,9 +1521,11 @@ void ScanControlHuiChuan::performTasks()
         return;
     }
 
-    if (busIdle.elapsed() < (motionActive ? kBusGapMs : kIdleGapMs)) {
+    if (busIdle.elapsed() < (motionActive ? kPollGapMs : kIdleGapMs))
         return;
-    }
+    // 控制指令刚写出后给网关/485 回显与应答留出安全间隔，避免查询帧和控制帧/回显撞车
+    if (sinceLastCtrlFrame.isValid() && sinceLastCtrlFrame.elapsed() < kCtrlToPollGapMs)
+        return;
 
     // 设零等特殊序列期间暂停位置轮询
     if (!pushsend) {
@@ -1070,6 +1574,47 @@ void ScanControlHuiChuan::dropPendingMotorOff(quint8 motorId)
     }
 }
 
+// 0x80/0x81/0x19/0x76 写出后的统一清理：
+// 清除该轴的未完成目标、指令/移动时间窗、等待坐标对齐的暂存目标以及点动跟踪。
+// 队列路径(writeFrame)和断线/退出直写路径(releaseMotorsDirect)共用，避免状态残留。
+void ScanControlHuiChuan::resetAxisMotionState(quint8 motorId, const char* reason)
+{
+    const bool all = (motorId != 1 && motorId != 2);
+    const int from = all ? 1 : motorId;
+    const int to   = all ? 2 : motorId;
+    bool resetJog = all;
+    for (int id = from; id <= to; ++id) {
+        axisHasTarget[id] = false;
+        axisTargetSwMm[id] = 0.0;
+        sinceAxisCmd[id].invalidate();
+        sinceAxisMove[id].invalidate();
+        sinceAxisStop[id].restart();
+        axisStopSettled[id] = false;
+        if (hasPendingMotion[id]) {
+            hasPendingMotion[id] = false;
+            qCInfo(lcBus) << (id == 2 ? "X" : "Y")
+                          << "轴取消暂存的位置目标(" << reason << ")";
+        }
+        if (jogAxisId == id) {
+            jogAxisId = 0;
+            jogCollisionStopped = false;
+            jogHasPos = false;
+            resetJog = true;
+        }
+    }
+    if (resetJog) {
+        // 电机被停止/断使能/重启后旧的点动按键状态不再有效，避免松开时再发速度指令
+        if (axisJog != NotAxisJog) {
+            axisJog = NotAxisJog;
+            lastAxisJog = NotAxisJog;
+        }
+    }
+    if (all) {
+        sinceMotionCmd.invalidate();
+        nextActiveQueryAxis = 2;
+    }
+}
+
 
 bool ScanControlHuiChuan::writeFrame(const QByteArray& frame)
 {
@@ -1082,11 +1627,40 @@ bool ScanControlHuiChuan::writeFrame(const QByteArray& frame)
     const qint64 written = tcpSocket->write(frame);
     tcpSocket->flush();
     busIdle.restart();
+    if (written == frame.size())
+        sinceLastTxFrame.restart();
     const bool isPoll = (cmd == 0x92);
-    // 记录运动指令：决定后续轮询节奏(运动中/空闲)以及优先查询哪一轴
+    if (!isPoll)
+        sinceLastCtrlFrame.restart();
+    // 记录运动指令：决定后续轮询节奏(运动中/空闲)以及按轴优先查询
     if (cmd == 0xA4 || cmd == 0xA2) {
         sinceMotionCmd.restart();
-        activeAxisId = frame.size() >= 3 ? quint8(frame[2]) : 0;
+        const quint8 id = frame.size() >= 3 ? quint8(frame[2]) : 0;
+        if (id == 1 || id == 2) {
+            sinceAxisCmd[id].restart();
+            if (cmd == 0xA2) {
+                // 速度模式(点动)没有位置目标：清掉旧目标，靠指令/移动时间窗维持高频
+                axisHasTarget[id] = false;
+            } else {
+                sinceAxisMove[id].invalidate();
+            }
+        }
+        sinceOtherAxisQuery.invalidate();
+    }
+    // 停止/断使能/设零重启会取消尚未完成的位置目标，结束高频轮询状态
+    if (cmd == 0x81 || cmd == 0x80 || cmd == 0x19 || cmd == 0x76) {
+        const quint8 id = frame.size() >= 3 ? quint8(frame[2]) : 0;
+        resetAxisMotionState(id, "停止/断使能/设零");
+    }
+    if (cmd == 0x80) {
+        const quint8 id = frame.size() >= 3 ? quint8(frame[2]) : 0;
+        if (id == 2) motorOffX = true;
+        else if (id == 1) motorOffY = true;
+        sinceMotionCmd.invalidate();
+    } else if (cmd == 0x88) {
+        const quint8 id = frame.size() >= 3 ? quint8(frame[2]) : 0;
+        if (id == 2) motorOffX = false;
+        else if (id == 1) motorOffY = false;
     }
     if (written != frame.size()) {
         statWriteFails++;
@@ -1098,8 +1672,8 @@ bool ScanControlHuiChuan::writeFrame(const QByteArray& frame)
                          << tcpSocket->errorString() << "hex:" << frame.toHex(' ').toUpper();
         return false;
     }
-    // 每一帧（含位置查询）都记原始字节；位置查询用 Debug 级别避免 Info 刷屏
-    qCDebug(lcBus) << "TX hex:" << frame.toHex(' ').toUpper();
+    // 正常逐帧日志已精简：不再为每个查询帧写 TX hex/TX 日志（统计看每 10 秒汇总），
+    // 只在超时/坏帧/停扫诊断时附带原始样本。控制指令仍保留 INFO 级 TX 描述。
     if (!isPoll) {
         statCmdFrames++;
         qCInfo(lcBus) << "TX" << describeFrame(frame) << "| 队列剩余" << txQueue.size();
@@ -1118,6 +1692,24 @@ void ScanControlHuiChuan::resetBusState()
     waitingPosReply = false;
     missedPosReplyCount = 0;
     queryXNext = true;
+    cancelZeroWait("断线重连");
+    stopSettleActive = false;
+    // 断开/重连时把当前可信坐标落盘；若断开瞬间轴是静止的，重连首帧再核对一次位置，
+    // 防止断线期间驱动器断电重启导致多圈计数清零。
+    const bool wasMotionActive = isMotionActive();
+    saveTrustedPositionNow();
+    if (!wasMotionActive) {
+        startupBaselineCheckX = absMemValidX && !anchorPendingX;
+        startupBaselineCheckY = absMemValidY && !anchorPendingY;
+    } else {
+        startupBaselineCheckX = false;
+        startupBaselineCheckY = false;
+    }
+    jogAxisId = 0;
+    jogCollisionStopped = false;
+    jogHasPos = false;
+    axisJog = NotAxisJog;
+    lastAxisJog = NotAxisJog;
     // 重连后位置可能已经变化，不能拿断线前的值做跳变过滤
     hasLastX = false;
     hasLastY = false;
@@ -1129,7 +1721,26 @@ void ScanControlHuiChuan::resetBusState()
     busIdle.restart();
     // 断线前的运动状态已失效，重连后先按空闲节奏轮询
     sinceMotionCmd.invalidate();
-    activeAxisId = 0;
+    for (int id = 1; id <= 2; ++id) {
+        sinceAxisCmd[id].invalidate();
+        sinceAxisMove[id].invalidate();
+        sinceAxisStop[id].invalidate();
+        axisStopSettled[id] = true;
+        axisHasTarget[id] = false;
+        axisTargetSwMm[id] = 0.0;
+    }
+    nextActiveQueryAxis = 2;
+    sinceOtherAxisQuery.invalidate();
+    clearPendingMotions("断线重连");
+    sinceLastTxFrame.invalidate();
+    sinceLastCtrlFrame.invalidate();
+    sinceLastRxBytes.invalidate();
+    lastRxSample.clear();
+    replyRxCaptured = false;
+    recentReplyLatencies.clear();
+    recentRxSamples.clear();
+    cumParseL1 = cumParseL2 = cumParseL3 = 0;
+    statL3OffsetMax = 0;
     statX = AxisStats();
     statY = AxisStats();
     statCmdFrames = statWriteFails = statQueueDrops = statQueuePeak = statJunkBytes = 0;
@@ -1173,6 +1784,27 @@ void ScanControlHuiChuan::tryAutoReconnect()
             reconnectTimer->stop();
     }
 
+    // 重连前先检查 WLAN 状态：若 WLAN 已断开，先恢复 Wi-Fi 链路，不直接 connectToHost，
+    // 否则 Windows 可能把连接交给代理/VPN TUN(198.18.x) 形成“假连接”。
+    const QString wlanState = wlanInterfacesState();
+    if (isWlanStateDisconnected(wlanState)) {
+        if (!sinceWifiResetAttempt.isValid() || sinceWifiResetAttempt.elapsed() >= 15000) {
+            sinceWifiResetAttempt.restart();
+            qCWarning(lcBus) << "重连前检测到 WLAN 状态:" << wlanState
+                             << "，先尝试重连 Wi-Fi 链路(不直接连网关)";
+            resetWifiLink();
+        } else {
+            qCWarning(lcBus) << "重连前检测到 WLAN 仍未连接(" << wlanState
+                             << ")，等待 Wi-Fi 恢复后重试";
+        }
+        scheduleReconnect("WLAN 未连接");
+        if (reconnectTimer && reconnectTimer->isActive()) {
+            reconnectTimer->setInterval(3000);
+            reconnectTimer->start(3000);
+        }
+        return;
+    }
+
     // 连续 3 次连不上时尝试恢复 Wi-Fi；无论是否掉线都使用固定热点 Profile。
     if (reconnectAttempts >= 3 && reconnectAttempts % 3 == 0
         && lastWifiResetAttempt != reconnectAttempts) {
@@ -1214,7 +1846,7 @@ void ScanControlHuiChuan::reportStats()
     };
 
     const qint64 uptimeMs = connectedSince.isValid() ? connectedSince.elapsed() : -1;
-    const QString summary = QString("通讯统计 %1s(连接保持%2ms, 状态%3, 队列%4): %5 %6 指令%7 队列峰值%8 写失败%9 队列丢弃%10 非位置字节%11 解析L1/L2/L3=%12/%13/%14")
+    const QString summary = QString("通讯统计 %1s(连接保持%2ms, 状态%3, 队列%4): %5 %6 指令%7 队列峰值%8 写失败%9 队列丢弃%10 非位置字节%11 解析L1/L2/L3=%12/%13/%14 收到未解析X/Y=%15/%16 无回包X/Y=%17/%18")
             .arg(windowMs / 1000.0, 0, 'f', 1)
             .arg(uptimeMs)
             .arg(tcpSocket ? lockeLog::socketStateName(tcpSocket->state()) : QString::fromUtf8("无"))
@@ -1222,7 +1854,9 @@ void ScanControlHuiChuan::reportStats()
             .arg(axisLine("X", statX), axisLine("Y", statY))
             .arg(statCmdFrames).arg(statQueuePeak).arg(statWriteFails)
             .arg(statQueueDrops).arg(statJunkBytes)
-            .arg(statParseL1).arg(statParseL2).arg(statParseL3);
+            .arg(statParseL1).arg(statParseL2).arg(statParseL3)
+            .arg(statX.badReplies).arg(statY.badReplies)
+            .arg(statX.noReply).arg(statY.noReply);
 
     const bool staleX = isStale(statX);
     const bool staleY = isStale(statY);
@@ -1242,6 +1876,8 @@ void ScanControlHuiChuan::reportStats()
         if (staleY) qCWarning(lcPos) << "Y 轴位置停更超过" << kStaleMs << "ms，界面显示的 Y 不是实时值";
         if (streamDamaged)
             qCWarning(lcBus) << "位置回包降级命中 L2" << statParseL2 << "次/L3" << statParseL3
+                             << "次；收到回包但解析失败 X" << statX.badReplies << "次/Y" << statY.badReplies
+                             << "次，完全没有回包 X" << statX.noReply << "次/Y" << statY.noReply
                              << "次，网关在改写字节流。请检查工作模式是否为"
                                 "TCP Server + 透明传输(不能是 Modbus RTU 转换)，打包时间是否为 0";
         if (junkFlood)
@@ -1255,6 +1891,8 @@ void ScanControlHuiChuan::reportStats()
     // 窗口计数清零；连续超时和最后更新时间跨窗口保留
     for (AxisStats* s : {&statX, &statY}) {
         s->queries = s->replies = s->timeouts = s->late = s->rejects = 0;
+        s->badReplies = s->noReply = 0;
+        s->timeoutWarned = false;
     }
     statCmdFrames = statWriteFails = statQueueDrops = statJunkBytes = 0;
     statParseL1 = statParseL2 = statParseL3 = 0;
@@ -1262,6 +1900,170 @@ void ScanControlHuiChuan::reportStats()
     statWindow.start();
 }
 
+
+
+// 位置回包/通讯异常导致停扫时的现场快照：
+//   1) TCP 连接状态、最近收发时间、队列/缓冲、X/Y 通讯与解析统计
+//   2) 本机活动网卡与 IPv4
+//   3) WiFi 状态（netsh wlan show interfaces）
+//   4) 到网关的 ping（丢包/延迟）
+// netsh/ping 用异步 QProcess，不阻塞界面；结果回来后再写日志。
+void ScanControlHuiChuan::logCommDiagnostics(const QString &reason)
+{
+    auto ageText = [](const QElapsedTimer &t) -> QString {
+        return t.isValid() ? QString::number(t.elapsed()) + QStringLiteral("ms")
+                           : QString::fromUtf8("从未");
+    };
+    auto axisText = [](const QString &name, const AxisStats &s) -> QString {
+        const QString since = s.sinceUpdate.isValid()
+                ? QString::number(s.sinceUpdate.elapsed()) + QStringLiteral("ms")
+                : QString::fromUtf8("从未");
+        return QString("本窗口 查询%1 回包%2 超时%3 迟到%4 过滤%5, 连续超时%6, 距上次有效位置%7")
+                .arg(s.queries).arg(s.replies).arg(s.timeouts).arg(s.late).arg(s.rejects)
+                .arg(s.timeoutStreak).arg(since)
+                .prepend(name + "[").append("]");
+    };
+
+    const bool connected = tcpSocket && tcpSocket->state() == QAbstractSocket::ConnectedState;
+    qCWarning(lcBus) << "通讯诊断[" << reason << "] TCP:"
+                     << "网关" << PlcIP << PlcPort
+                     << "socket" << lockeLog::socketStateName(tcpSocket ? tcpSocket->state() : QAbstractSocket::UnconnectedState)
+                     << "本地" << (connected ? tcpSocket->localAddress().toString() : QStringLiteral("-"))
+                     << (connected ? int(tcpSocket->localPort()) : 0)
+                     << "对端" << (connected ? tcpSocket->peerAddress().toString() : QStringLiteral("-"))
+                     << (connected ? int(tcpSocket->peerPort()) : 0)
+                     << "连接保持" << (connectedSince.isValid() ? connectedSince.elapsed() : -1) << "ms"
+                     << "socket错误" << (tcpSocket ? static_cast<int>(tcpSocket->error()) : 0)
+                     << (tcpSocket ? tcpSocket->errorString() : QStringLiteral("-"));
+    qCWarning(lcBus) << "通讯诊断[" << reason << "] 总线:"
+                     << "距上次TX" << ageText(sinceLastTxFrame)
+                     << "距上次RX" << ageText(sinceLastRxBytes)
+                     << "在途查询" << waitingPosReply
+                     << "发送队列" << txQueue.size()
+                     << "接收缓冲" << rxBuffer.size() << "字节"
+                     << "最近RX样本:" << lastRxSample.toHex(' ').toUpper();
+    qCWarning(lcBus).noquote()
+            << QString("通讯诊断[%1] 统计: %2 %3 解析L1/L2/L3=%4/%5/%6 非位置字节=%7")
+               .arg(reason)
+               .arg(axisText(QStringLiteral("X"), statX))
+               .arg(axisText(QStringLiteral("Y"), statY))
+               .arg(statParseL1).arg(statParseL2).arg(statParseL3).arg(statJunkBytes);
+
+    // 数据透传透明度：本次连接累计的完整帧/丢头帧/坏帧/无回包占比。
+    // 正常透明网关应几乎全是 L1 完整帧；L2/L3/收到未解析越多说明字节流被改写越重。
+    const qint64 cumTotal = cumParseL1 + cumParseL2 + cumParseL3
+            + statX.cumBadReplies + statY.cumBadReplies
+            + statX.cumNoReply + statY.cumNoReply;
+    const double l1Pct = cumTotal > 0 ? 100.0 * double(cumParseL1) / double(cumTotal) : 0.0;
+    qCWarning(lcBus).noquote()
+            << QString("通讯诊断[%1] 数据透传透明度(本次连接累计): 完整14字节帧L1=%2 丢头可恢复L2=%3 L3=%4(L3最大丢头偏移%5字节) 收到字节但无法解析 X=%6/Y=%7 完全无回包 X=%8/Y=%9 完整帧L1占比=%10 (100=完全透明)")
+               .arg(reason)
+               .arg(cumParseL1).arg(cumParseL2).arg(cumParseL3).arg(statL3OffsetMax)
+               .arg(statX.cumBadReplies).arg(statY.cumBadReplies)
+               .arg(statX.cumNoReply).arg(statY.cumNoReply)
+               .arg(l1Pct, 0, 'f', 1);
+
+    // 网络波动：最近若干次“位置查询发出 → 第一次收到 TCP 字节”的延迟分布与相邻抖动
+    if (!recentReplyLatencies.isEmpty()) {
+        const int n = recentReplyLatencies.size();
+        qint64 mn = recentReplyLatencies.first();
+        qint64 mx = mn;
+        qint64 sum = 0;
+        qint64 jitterSum = 0;
+        qint64 maxDelta = 0;
+        for (int k = 0; k < n; ++k) {
+            const qint64 v = recentReplyLatencies.at(k);
+            mn = qMin(mn, v);
+            mx = qMax(mx, v);
+            sum += v;
+            if (k > 0) {
+                const qint64 d = qAbs(v - recentReplyLatencies.at(k - 1));
+                jitterSum += d;
+                maxDelta = qMax(maxDelta, d);
+            }
+        }
+        const double avg = double(sum) / n;
+        const double jitter = n > 1 ? double(jitterSum) / (n - 1) : 0.0;
+        qCWarning(lcBus).noquote()
+                << QString("通讯诊断[%1] 网络波动(查询→首包, 最近%2次): 最小%3ms 平均%4ms 最大%5ms 相邻抖动均值%6ms 最大抖动%7ms")
+                   .arg(reason).arg(n).arg(mn)
+                   .arg(avg, 0, 'f', 1).arg(mx)
+                   .arg(jitter, 0, 'f', 1).arg(maxDelta);
+    } else {
+        qCWarning(lcBus) << "通讯诊断[" << reason << "] 网络波动: 尚无位置回包延迟样本";
+    }
+
+    // 最近几条原始 RX 样本：直观看出是否是“只坏帧头”的确定性改写
+    QStringList rxSamples;
+    for (const QByteArray &b : recentRxSamples)
+        rxSamples << QString::fromLatin1(b.toHex(' ').toUpper());
+    qCWarning(lcBus).noquote()
+            << QString("通讯诊断[%1] 最近RX原始样本(最多3条): %2")
+               .arg(reason)
+               .arg(rxSamples.isEmpty() ? QString::fromUtf8("(无)") : rxSamples.join(QStringLiteral(" ; ")));
+
+    // 本机网卡：哪个网卡有 IPv4、是否 Up/Running
+    const QList<QNetworkInterface> ifaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface &ni : ifaces) {
+        const auto flags = ni.flags();
+        const bool up = flags.testFlag(QNetworkInterface::IsUp);
+        const bool running = flags.testFlag(QNetworkInterface::IsRunning);
+        if (!up && !running)
+            continue;
+        QStringList ipv4s;
+        for (const QNetworkAddressEntry &ae : ni.addressEntries()) {
+            if (ae.ip().protocol() == QAbstractSocket::IPv4Protocol)
+                ipv4s << ae.ip().toString();
+        }
+        qCWarning(lcBus) << "通讯诊断[" << reason << "] 网卡:"
+                         << ni.humanReadableName() << "/" << ni.name()
+                         << "Up" << up << "Running" << running
+                         << "IPv4" << ipv4s.join(",");
+    }
+
+    // WiFi 状态（异步，避免卡界面）
+    QProcess *wifiProc = new QProcess(this);
+    connect(wifiProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, wifiProc, reason](int exitCode, QProcess::ExitStatus status) {
+        const QString out = compactProcOutput(wifiProc->readAllStandardOutput());
+        qCWarning(lcBus).noquote()
+                << QString("通讯诊断[%1] WiFi(netsh wlan show interfaces): exit=%2 %3 %4")
+                   .arg(reason)
+                   .arg(exitCode)
+                   .arg(status == QProcess::NormalExit ? QString::fromUtf8("正常退出") : QString::fromUtf8("异常退出"))
+                   .arg(out.isEmpty() ? QString::fromUtf8("(无输出)") : out);
+        wifiProc->deleteLater();
+    });
+    connect(wifiProc, &QProcess::errorOccurred, this,
+            [wifiProc, reason](QProcess::ProcessError err) {
+        qCWarning(lcBus) << "通讯诊断[" << reason << "] WiFi 查询失败: QProcess error" << int(err)
+                         << wifiProc->errorString();
+        wifiProc->deleteLater();
+    });
+    wifiProc->start("netsh", QStringList() << "wlan" << "show" << "interfaces");
+
+    // 到网关的 ping（异步）：判断网络/WiFi 链路是否丢包或延迟异常
+    QProcess *pingProc = new QProcess(this);
+    connect(pingProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, pingProc, reason](int exitCode, QProcess::ExitStatus status) {
+        const QString out = compactProcOutput(pingProc->readAllStandardOutput(), 800);
+        qCWarning(lcBus).noquote()
+                << QString("通讯诊断[%1] ping网关 %2: exit=%3 %4 %5")
+                   .arg(reason)
+                   .arg(PlcIP)
+                   .arg(exitCode)
+                   .arg(status == QProcess::NormalExit ? QString::fromUtf8("正常退出") : QString::fromUtf8("异常退出"))
+                   .arg(out.isEmpty() ? QString::fromUtf8("(无输出)") : out);
+        pingProc->deleteLater();
+    });
+    connect(pingProc, &QProcess::errorOccurred, this,
+            [pingProc, reason](QProcess::ProcessError err) {
+        qCWarning(lcBus) << "通讯诊断[" << reason << "] ping 失败: QProcess error" << int(err)
+                         << pingProc->errorString();
+        pingProc->deleteLater();
+    });
+    pingProc->start("ping", QStringList() << "-n" << "4" << "-w" << "1000" << PlcIP);
+}
 
 
 void ScanControlHuiChuan::updataCurrentPos()
@@ -1276,20 +2078,36 @@ void ScanControlHuiChuan::updataCurrentPos()
         return;
     }
 
-    // 选中本次要查的轴：运动中优先查运动轴（扫查时只有它在动，另一轴只需心跳），
-    // 空闲时两轴轮流查。这样运动轴采样更快，同时不再把一半帧浪费在静止轴上。
+    // 选中本次要查的轴：
+    //   - 两轴都在运动(回原/第一点/自由运动)：两轴交替高频轮询，都不降成心跳；
+    //   - 只有一轴运动：优先查运动轴，另一轴按心跳刷新；
+    //   - 都空闲：两轴轮流查。
     quint8 axisId = 0;
-    const bool motionActive = sinceMotionCmd.isValid()
-            && sinceMotionCmd.elapsed() < kActiveHoldMs;
-    if (motionActive && activeAxisId != 0) {
-        const quint8 otherId = (activeAxisId == 2) ? 1 : 2;
+    const bool activeX = isAxisMotionActive(2);
+    const bool activeY = isAxisMotionActive(1);
+    if (activeX && activeY) {
+        axisId = (nextActiveQueryAxis == 1) ? 1 : 2;
+        nextActiveQueryAxis = (axisId == 2) ? 1 : 2;
+    } else if (activeX || activeY) {
+        const quint8 activeId = activeX ? 2 : 1;
+        const quint8 otherId = (activeId == 2) ? 1 : 2;
         const AxisStats& other = axisStat(otherId);
         // 另一轴连续超时(可能未上电/断线)时把心跳放宽到 3s，避免白白占用总线
         const int refreshMs = other.timeoutStreak >= kTimeoutWarnStreak
-                ? 3000 : kOtherAxisRefreshMs;
+                ? 2000 : kOtherAxisRefreshMs;
         const bool otherStale = !other.sinceUpdate.isValid()
                 || other.sinceUpdate.elapsed() > refreshMs;
-        axisId = otherStale ? otherId : activeAxisId;
+        // 另一轴每次心跳最多只让出一次查询机会：
+        // 即使它回包一直解析失败(sinceUpdate 不刷新)，也不能连续抢走总线、
+        // 把真正在运动的轴饿到 1Hz 以下。
+        const bool otherQueryDue = !sinceOtherAxisQuery.isValid()
+                || sinceOtherAxisQuery.elapsed() >= refreshMs;
+        if (otherStale && otherQueryDue) {
+            axisId = otherId;
+            sinceOtherAxisQuery.restart();
+        } else {
+            axisId = activeId;
+        }
     } else {
         axisId = queryXNext ? 2 : 1;      // 2 = X轴电机, 1 = Y轴电机
         queryXNext = !queryXNext;
@@ -1305,6 +2123,7 @@ void ScanControlHuiChuan::updataCurrentPos()
 
     if (writeFrame(frame92)) {
         waitingPosReply = true;
+        replyRxCaptured = false;
         posReplyWait.restart();
         axisStat(axisId).queries++;
     } else {
@@ -1340,16 +2159,38 @@ void ScanControlHuiChuan::perfromJogTasks()
     const int yPlusSpeed = invertYAxis ? -static_cast<int>(speed) :  static_cast<int>(speed);
     const int yMinusSpeed = -yPlusSpeed;
 
-    switch (axisJog) {
-    case XJogAddPressed:    sendCommandTcp(motorIdX, xPlusSpeed,  0xA2); break;
-    case XJogSubPressed:    sendCommandTcp(motorIdX, xMinusSpeed, 0xA2); break;
-    case XJogAddReleased:
-    case XJogSubReleased:   sendCommandTcp(motorIdX, 0,           0xA2); break;
+    auto sendJog = [this](quint8 id, int speedValue) {
+        sendCommandTcp(id, speedValue, 0xA2);
+        if (speedValue == 0) {
+            if (jogAxisId == id) {
+                jogAxisId = 0;
+                jogCollisionStopped = false;
+                jogHasPos = false;
+            }
+        } else {
+            jogAxisId = id;
+            jogSpeedSign = speedValue > 0 ? 1 : -1;
+            jogCollisionStopped = false;
+            jogHasPos = false;
+            jogBestPos = 0.0;
+            jogElapsed.restart();
+            jogProgressSince.start();
+            qCInfo(lcUi) << "点动保护启动: 轴" << (id == 1 ? "Y" : "X")
+                         << "方向" << (speedValue > 0 ? "+" : "-")
+                         << "速度" << (speedValue / 6000.0) << "mm/s";
+        }
+    };
 
-    case YJogAddPressed:    sendCommandTcp(motorIdY, yPlusSpeed,  0xA2); break;
-    case YJogSubPressed:    sendCommandTcp(motorIdY, yMinusSpeed, 0xA2); break;
+    switch (axisJog) {
+    case XJogAddPressed:    sendJog(motorIdX, xPlusSpeed);  break;
+    case XJogSubPressed:    sendJog(motorIdX, xMinusSpeed); break;
+    case XJogAddReleased:
+    case XJogSubReleased:   sendJog(motorIdX, 0);           break;
+
+    case YJogAddPressed:    sendJog(motorIdY, yPlusSpeed);  break;
+    case YJogSubPressed:    sendJog(motorIdY, yMinusSpeed); break;
     case YJogAddReleased:
-    case YJogSubReleased:   sendCommandTcp(motorIdY, 0,           0xA2); break;
+    case YJogSubReleased:   sendJog(motorIdY, 0);           break;
 
     case NotAxisJog:        break;
     default:
@@ -1361,16 +2202,103 @@ void ScanControlHuiChuan::perfromJogTasks()
     lastAxisJog = axisJog;
 }
 
+// 点动(0xA2 速度模式)防撞/堵转保护：
+// 按下后宽限 kJogCollisionGraceMs；反馈新鲜期间，若位置在指令方向上长时间没有新进展
+// (顶住不动)或反向回弹超过 kJogCollisionReboundMm，立即发 0x81 停止该轴。
+void ScanControlHuiChuan::checkJogCollision()
+{
+    if (jogAxisId != 1 && jogAxisId != 2)
+        return;
+    if (jogCollisionStopped)
+        return;
+
+    const AxisStats& st = axisStat(static_cast<quint8>(jogAxisId));
+    const qint64 age = st.sinceUpdate.isValid() ? st.sinceUpdate.elapsed() : -1;
+    const bool hasPos = (jogAxisId == 2) ? hasLastX : hasLastY;
+    const bool anchorPending = (jogAxisId == 2) ? anchorPendingX : anchorPendingY;
+    if (!hasPos || anchorPending || age < 0 || age > kJogCollisionRecentFeedbackMs) {
+        // 回包不新鲜：无法区分“没动”和“丢帧”，重新开始进展计时，不判碰撞
+        jogHasPos = false;
+        jogProgressSince.restart();
+        return;
+    }
+
+    const double pos = (jogAxisId == 2) ? lastXmm : lastYmm;
+    if (!jogHasPos) {
+        jogHasPos = true;
+        jogBestPos = pos;
+        jogProgressSince.restart();
+    }
+    bool rebound = false;
+    if (jogSpeedSign > 0) {
+        if (pos > jogBestPos + 0.05) {
+            jogBestPos = pos;
+            jogProgressSince.restart();
+        } else if (pos < jogBestPos - kJogCollisionReboundMm) {
+            rebound = true;
+        }
+    } else {
+        if (pos < jogBestPos - 0.05) {
+            jogBestPos = pos;
+            jogProgressSince.restart();
+        } else if (pos > jogBestPos + kJogCollisionReboundMm) {
+            rebound = true;
+        }
+    }
+
+    const qint64 elapsed = jogElapsed.isValid() ? jogElapsed.elapsed() : 0;
+    const qint64 noProgressMs = jogProgressSince.isValid() ? jogProgressSince.elapsed() : 0;
+    if (elapsed < kJogCollisionGraceMs)
+        return;
+    const bool stalled = noProgressMs >= kJogCollisionNoProgressMs;
+    if (!rebound && !stalled)
+        return;
+
+    jogCollisionStopped = true;
+    const char* axisName = (jogAxisId == 2) ? "X" : "Y";
+    qCCritical(lcUi) << "点动" << axisName << "轴疑似碰撞/堵转，立即停止:"
+                     << (rebound ? "检测到回弹/反向移动" : "长时间无进展")
+                     << "位置" << pos << "mm 最好" << jogBestPos << "mm"
+                     << "点动持续" << elapsed << "ms 无进展" << noProgressMs
+                     << "ms 反馈" << age << "ms 速度"
+                     << (jogSpeedSign * speed / 6000.0) << "mm/s";
+    // 立即插队发 0x81 停止该轴；松开按键后速度 0 指令照常发送
+    QByteArray frame;
+    frame.append(static_cast<char>(0x3E));
+    frame.append(static_cast<char>(0x81));
+    frame.append(static_cast<char>(jogAxisId));
+    frame.append(static_cast<char>(0x00));
+    frame.append(static_cast<char>(calculateChecksum(frame)));
+    enqueueFrame(frame, true);
+}
+
 
 
 
 void ScanControlHuiChuan::sendCommandTcp(quint8 motorId, int speedValue,int cmd) {
 
-
+    ++motionCommandSeq;
+    cancelZeroWait("收到速度指令");
+    // 点动/速度指令操作员主动接管该轴：取消因等待坐标对齐而暂存的旧位置目标，
+    // 避免对齐完成后旧目标自动下发造成意外运动
+    if ((motorId == 1 || motorId == 2) && hasPendingMotion[motorId]) {
+        hasPendingMotion[motorId] = false;
+        qCInfo(lcBus) << (motorId == 0x02 ? "X" : "Y")
+                      << "轴取消暂存的位置目标(点动/速度指令覆盖)";
+    }
 
     if (!tcpSocket || tcpSocket->state() != QAbstractSocket::ConnectedState) {
         qCWarning(lcBus) << "点动/速度指令未发送: 网关未连接, 电机" << motorId << "速度" << speedValue / 6000.0;
         return;
+    }
+
+    // 点动/速度指令同样属于运动：清掉静止标记并落盘
+    if (motorId == 2 && savedIdleX) {
+        savedIdleX = false;
+        savePositionMemory();
+    } else if (motorId == 1 && savedIdleY) {
+        savedIdleY = false;
+        savePositionMemory();
     }
 
     // 构造帧命令部分（同串口逻辑）
@@ -1403,6 +2331,33 @@ void ScanControlHuiChuan::sendCommandTcp(quint8 motorId, int speedValue,int cmd)
 
 void ScanControlHuiChuan::runPosintion(int64_t angleControl, uint32_t maxSpeed)
 {
+    ++motionCommandSeq;
+    cancelZeroWait("收到位置指令");
+    // 运动一开始就把该轴“静止”标记清掉并落盘：若程序在运动中段被强杀，
+    // 下次启动只提示位置不符，不会误按旧坐标自动重新锚定。
+    if (motorId == 0x02 && savedIdleX) {
+        savedIdleX = false;
+        savePositionMemory();
+    } else if (motorId == 0x01 && savedIdleY) {
+        savedIdleY = false;
+        savePositionMemory();
+    }
+    // 0x80 断使能会清驱动器多圈计数；在新坐标基准(offset)还没重建完成前，
+    // 旧 posOffset 算出的 0xA4 目标角度是错的，会跑到错误位置撞机。
+    // 这里先把目标暂存，等 anchorPositionReference 对齐完成后自动补发。
+    if (motorId == 1 || motorId == 2) {
+        const bool anchorPending = (motorId == 0x02) ? anchorPendingX : anchorPendingY;
+        if (anchorPending) {
+            hasPendingMotion[motorId] = true;
+            pendingAngleControl[motorId] = angleControl;
+            pendingMaxSpeed[motorId] = maxSpeed;
+            qCInfo(lcBus) << (motorId == 0x02 ? "X" : "Y")
+                          << "轴位置基准尚未对齐(0x80 之后)，暂存位置目标"
+                          << (angleControl * 0.01 / 60.0) << "mm 限速"
+                          << (maxSpeed / 6000.0) << "mm/s，对齐完成后自动下发";
+            return;
+        }
+    }
     // 不再 clear rxBuffer：A4 命令和位置回包是两条独立的协议帧，
     // parseAngleByChecksum 已经能从混合流里挑出 92/08DA/08D9 帧，
     // 这里粗暴 clear 反而会把还没消费完的位置回包丢掉。
@@ -1412,6 +2367,15 @@ void ScanControlHuiChuan::runPosintion(int64_t angleControl, uint32_t maxSpeed)
     // 减掉对齐偏移后，即使 0x80 把驱动器多圈计数清过，走过的距离仍然等于软件坐标差。
     const double offsetMm = (motorId == 0x02) ? posOffsetX : posOffsetY;
     const int64_t driverAngle = angleControl - static_cast<int64_t>(qRound64(offsetMm * 6000.0));
+
+    // 记录该轴的位置目标(软件坐标 mm)：位置模式下只要目标还没到就保持高频轮询，
+    // 避免长行程/回原过程中因几帧位置回包丢失就被降成 1~3 秒心跳。
+    if (motorId == 1 || motorId == 2) {
+        axisHasTarget[motorId] = true;
+        axisTargetSwMm[motorId] = angleControl * 0.01 / 60.0;
+        sinceAxisCmd[motorId].restart();
+        sinceAxisMove[motorId].invalidate();
+    }
 
 
     /* ---------- CMD FRAME ---------- */
@@ -1536,6 +2500,10 @@ void ScanControlHuiChuan::anchorPositionReference(quint8 axisId, double rawMm)
     pending = false;
     if (!valid) {
         offset = 0;
+        if (hasPendingMotion[axisId]) {
+            hasPendingMotion[axisId] = false;
+            qCWarning(lcBus) << axisName << "轴无可信坐标基准，丢弃暂存的位置目标";
+        }
         qCWarning(lcBus) << axisName
                          << "轴没有可信坐标基准，断使能后无法对齐，请重新“设置零点”";
         return;
@@ -1549,8 +2517,59 @@ void ScanControlHuiChuan::anchorPositionReference(quint8 axisId, double rawMm)
                   << "->" << QString::number(offset, 'f', 3);
 
     // 对齐后软件坐标会跳一段，别让跳变过滤把这帧丢掉
-    if (isX) { hasLastX = false; rejectCountX = 0; }
-    else     { hasLastY = false; rejectCountY = 0; }
+    if (isX) {
+        absMemX = savedSw;
+        absMemValidX = true;
+        hasLastX = false;
+        rejectCountX = 0;
+    } else {
+        absMemY = savedSw;
+        absMemValidY = true;
+        hasLastY = false;
+        rejectCountY = 0;
+    }
+    // 对齐完成立即落盘(带新 offset 和 pending=false)：
+    // 避免对齐后很快强杀/断电，下次启动仍按旧的 released 状态重复对齐到旧坐标。
+    savePositionMemory();
+
+    // 有因等待对齐而暂存的位置目标：现在 offset 已更新，用新坐标立即补发
+    if (hasPendingMotion[axisId]) {
+        const int64_t pendingAngle = pendingAngleControl[axisId];
+        const uint32_t pendingSpeed = pendingMaxSpeed[axisId];
+        hasPendingMotion[axisId] = false;
+        qCInfo(lcBus) << axisName << "轴位置基准已对齐，补发暂存的位置目标"
+                      << (pendingAngle * 0.01 / 60.0) << "mm 限速"
+                      << (pendingSpeed / 6000.0) << "mm/s";
+        const quint8 savedMotorId = motorId;
+        motorId = axisId;
+        runPosintion(pendingAngle, pendingSpeed);
+        motorId = savedMotorId;
+    }
+}
+
+void ScanControlHuiChuan::clearPendingMotions(const char* reason)
+{
+    for (int id = 1; id <= 2; ++id) {
+        if (hasPendingMotion[id]) {
+            hasPendingMotion[id] = false;
+            qCInfo(lcBus) << (id == 2 ? "X" : "Y")
+                          << "轴取消暂存的位置目标(" << reason << ")";
+        }
+    }
+}
+
+// 把当前可信坐标立即落盘（主界面在每点到位/手动回原到位时调用）
+void ScanControlHuiChuan::saveTrustedPositionNow()
+{
+    if (hasLastX && !anchorPendingX) {
+        absMemX = lastXmm;
+        absMemValidX = true;
+    }
+    if (hasLastY && !anchorPendingY) {
+        absMemY = lastYmm;
+        absMemValidY = true;
+    }
+    savePositionMemory();
 }
 
 void ScanControlHuiChuan::savePositionMemory()
@@ -1562,7 +2581,16 @@ void ScanControlHuiChuan::savePositionMemory()
     settings->setValue("validY", absMemValidY);
     settings->setValue("absX", absMemX);
     settings->setValue("absY", absMemY);
-    // released=1 表示发过 0x80，重启后驱动器读数已平移，必须重新对齐
+    // 持久化当前对齐偏移：程序异常退出后驱动器未掉电时可直接接续软件坐标
+    settings->setValue("offsetX", posOffsetX);
+    settings->setValue("offsetY", posOffsetY);
+    // 每轴分别记录“是否还等待用新读数重建 offset”，避免一轴已完成另一轴仍 pending 时误判
+    settings->setValue("pendingX", anchorPendingX);
+    settings->setValue("pendingY", anchorPendingY);
+    // 是否处于静止(供下次启动判断位置不符时是否允许按记忆坐标重新锚定)
+    settings->setValue("idleX", savedIdleX);
+    settings->setValue("idleY", savedIdleY);
+    // released 兼容旧配置：表示发过 0x80，重启后驱动器读数已平移，需要重新对齐
     settings->setValue("released", anchorPendingX || anchorPendingY);
     settings->endGroup();
     settings->sync();
@@ -1578,17 +2606,30 @@ void ScanControlHuiChuan::loadPositionMemory()
     absMemValidX = settings->value("validX", false).toBool();
     absMemValidY = settings->value("validY", false).toBool();
     const bool released = settings->value("released", false).toBool();
+    posOffsetX = settings->value("offsetX", 0.0).toDouble();
+    posOffsetY = settings->value("offsetY", 0.0).toDouble();
+    const bool hasPerAxisPending = settings->contains("pendingX") || settings->contains("pendingY");
+    const bool pendingX = hasPerAxisPending ? settings->value("pendingX", false).toBool() : released;
+    const bool pendingY = hasPerAxisPending ? settings->value("pendingY", false).toBool() : released;
+    savedIdleX = settings->value("idleX", false).toBool();
+    savedIdleY = settings->value("idleY", false).toBool();
     settings->endGroup();
 
-    // 只有上次退出前确实发过 0x80，驱动器读数才整体平移过、需要重新对齐；
-    // 没发过（崩溃/断电）说明驱动器自己的多圈计数还在，直接用它。
     savedSwX = absMemX;
     savedSwY = absMemY;
-    anchorPendingX = released && absMemValidX;
-    anchorPendingY = released && absMemValidY;
+    anchorPendingX = pendingX && absMemValidX;
+    anchorPendingY = pendingY && absMemValidY;
+    // 非 pending 且有记忆坐标：启动首帧与记忆坐标比对，检测驱动器断电重启导致的多圈清零
+    startupBaselineCheckX = absMemValidX && !anchorPendingX;
+    startupBaselineCheckY = absMemValidY && !anchorPendingY;
     if (anchorPendingX || anchorPendingY) {
         qCInfo(lcBus) << "载入位置记忆(上次退出发过 0x80): X" << absMemX << "Y" << absMemY
                       << "mm, 连上后按第一帧位置读数重新对齐坐标";
+    } else if (absMemValidX || absMemValidY) {
+        qCInfo(lcBus) << "载入位置记忆: X" << (absMemValidX ? absMemX : 0.0)
+                      << "Y" << (absMemValidY ? absMemY : 0.0)
+                      << "mm 偏移 X" << posOffsetX << "Y" << posOffsetY
+                      << "，启动后首帧将核对位置是否与记忆一致";
     }
 }
 
@@ -1597,6 +2638,7 @@ void ScanControlHuiChuan::loadPositionMemory()
 // 走发送队列，保证与位置查询一问一答，避免和回包撞帧。
 void ScanControlHuiChuan::releaseMotors()
 {
+    stopSettleActive = false;
     if (!tcpSocket || tcpSocket->state() != QAbstractSocket::ConnectedState) {
         qCWarning(lcBus) << "断使能失败: 网关未连接，电机仍保持使能。"
                             "意外掉线时程序无法发送，需在网关配置通讯超时自动断使能";
@@ -1612,6 +2654,7 @@ void ScanControlHuiChuan::releaseMotors()
         return frame;
     };
     qCInfo(lcBus) << "断使能: X/Y 发送 0x80 电机关闭，电机可手推";
+    cancelZeroWait("断使能");
     enqueueFrame(buildOff(0x02));
     enqueueFrame(buildOff(0x01));
     motorOffX = true;
@@ -1621,6 +2664,7 @@ void ScanControlHuiChuan::releaseMotors()
 // 链路异常/退出时绕开队列直接写，尽最大努力在链路彻底断开前发出 0x80
 void ScanControlHuiChuan::releaseMotorsDirect(const char* reason, bool waitForSend)
 {
+    stopSettleActive = false;
     if (!tcpSocket || tcpSocket->state() != QAbstractSocket::ConnectedState) {
         qCWarning(lcBus) << "断使能未送达(" << reason << "): 链路已断，电机仍保持使能";
         return;
@@ -1637,6 +2681,15 @@ void ScanControlHuiChuan::releaseMotorsDirect(const char* reason, bool waitForSe
     const QByteArray data = buildOff(0x02) + buildOff(0x01);
     // 与队列路径一样：0x80 写入前先记住软件坐标，下一帧读数用来重建 offset
     rememberPositionBeforeOff(0x00);
+    // 与队列路径共用同一套清理：丢掉尚未发出的运动指令，清空两轴目标/暂存/点动跟踪和设零等待，
+    // 避免 0x80 之后调度器还把队列里的旧运动指令写出去。
+    cancelZeroWait(reason);
+    if (!txQueue.isEmpty()) {
+        qCInfo(lcBus) << "断使能(" << reason << "): 丢弃队列中" << txQueue.size() << "条未发出的指令";
+        txQueue.clear();
+    }
+    resetAxisMotionState(0x00, reason);
+    ++motionCommandSeq;
     const qint64 written = tcpSocket->write(data);
     tcpSocket->flush();
     busIdle.restart();
@@ -1672,6 +2725,8 @@ void ScanControlHuiChuan::releaseMotorsDirect(const char* reason, bool waitForSe
 
     motorOffX = true;
     motorOffY = true;
+    sinceLastTxFrame.restart();
+    sinceMotionCmd.invalidate();
     qCInfo(lcBus) << "断使能(" << reason << "): 0x80 已写入" << written << "字节"
                   << data.toHex(' ').toUpper();
 }
@@ -1679,12 +2734,15 @@ void ScanControlHuiChuan::releaseMotorsDirect(const char* reason, bool waitForSe
 void ScanControlHuiChuan::on_end(){
 
     qCInfo(lcBus) << "结束: X/Y 轴发送 0x81 停止";
+    cancelZeroWait("结束扫查");
     // 停止命令优先：丢掉还没发出的运动指令，两条 0x81 插到队首，
     // 等当前在途的位置回包结束后立即发出，不与回包撞帧。
     if (!txQueue.isEmpty()) {
         qCInfo(lcBus) << "停止: 丢弃" << txQueue.size() << "条未发出的指令";
     }
     txQueue.clear();
+    clearPendingMotions("结束扫查");
+    const quint64 endSeq = motionCommandSeq;
 
     auto buildStop = [this](quint8 id) {
         QByteArray frame;
@@ -1698,15 +2756,77 @@ void ScanControlHuiChuan::on_end(){
     enqueueFrame(buildStop(0x02), true);
     enqueueFrame(buildStop(0x01), true);
 
-    // 0x81 之后驱动器仍保持使能，再补两条 0x80 才能真正松开电机。
-    // 延后 600ms，确保停止帧先发出、电机已经减速停下。
-    QTimer::singleShot(600, this, [this]{
-        if (!txQueue.isEmpty()) {
-            qCInfo(lcBus) << "断使能延后: 队列仍有" << txQueue.size() << "条指令，本次跳过";
-            return;
-        }
+    // 0x81 之后驱动器仍保持使能，需要再补 0x80 松开电机。
+    // 但 0x80 会清掉驱动器多圈计数，之后要用“断使能瞬间的软件坐标”重建 offset；
+    // 如果按固定延时直接发，位置回包可能还停在运动/减速途中的旧值，
+    // 用旧坐标对齐会让整个坐标系偏移(表现为回原 0 点不对、多走一段撞限位)。
+    // 因此改为：等两轴都收到结束后的新位置回包且连续稳定后才发 0x80(见 checkStopSettle)。
+    stopSettleActive = true;
+    stopSettleEndSeq = endSeq;
+    stopSettleElapsed.start();
+    stopSettleStableSince.start();
+    stopSettleSeqX = posUpdateSeqX;
+    stopSettleSeqY = posUpdateSeqY;
+    stopSettleRefX = lastXmm;
+    stopSettleRefY = lastYmm;
+    qCInfo(lcBus) << "结束: 已下发 0x81 停止，等待两轴位置停稳并收到新位置回包后再发送 0x80 断使能"
+                  << "(当前 X=" << lastXmm << "mm Y=" << lastYmm << "mm"
+                  << " X反馈" << (statX.sinceUpdate.isValid() ? statX.sinceUpdate.elapsed() : -1)
+                  << "ms Y反馈" << (statY.sinceUpdate.isValid() ? statY.sinceUpdate.elapsed() : -1) << "ms)";
+}
+
+// 结束停机后的断使能前停稳确认：
+// 必须看到两轴在结束之后都更新过位置，且连续 kStopSettleStableMs 位置变化 <= 0.05mm，
+// 才发 0x80 断使能；超时仍未确认则保持电机使能并告警，避免用旧坐标重建 offset。
+void ScanControlHuiChuan::checkStopSettle()
+{
+    if (!stopSettleActive)
+        return;
+    if (motionCommandSeq != stopSettleEndSeq) {
+        stopSettleActive = false;
+        qCInfo(lcBus) << "跳过延迟断使能: 结束后已有新的运动指令(如回原/开始)，避免中途断使能";
+        return;
+    }
+    if (!tcpSocket || tcpSocket->state() != QAbstractSocket::ConnectedState) {
+        stopSettleActive = false;
+        qCWarning(lcBus) << "结束等待断使能取消: 网关已断开";
+        return;
+    }
+
+    const qint64 xAge = (hasLastX && statX.sinceUpdate.isValid()) ? statX.sinceUpdate.elapsed() : -1;
+    const qint64 yAge = (hasLastY && statY.sinceUpdate.isValid()) ? statY.sinceUpdate.elapsed() : -1;
+    const bool xNew = posUpdateSeqX > stopSettleSeqX;
+    const bool yNew = posUpdateSeqY > stopSettleSeqY;
+    const bool fresh = xNew && yNew
+            && xAge >= 0 && xAge <= kStopSettleFreshMs
+            && yAge >= 0 && yAge <= kStopSettleFreshMs;
+    if (!fresh) {
+        // 还没拿到结束后的两轴新位置(或回包太旧)：重新开始稳定计时
+        stopSettleStableSince.restart();
+    } else if (qAbs(lastXmm - stopSettleRefX) > kStopSettleEpsMm
+               || qAbs(lastYmm - stopSettleRefY) > kStopSettleEpsMm) {
+        // 位置仍在变化(减速/滑行)：更新参考位置并重新计时
+        stopSettleRefX = lastXmm;
+        stopSettleRefY = lastYmm;
+        stopSettleStableSince.restart();
+    }
+
+    if (fresh && stopSettleStableSince.elapsed() >= kStopSettleStableMs) {
+        stopSettleActive = false;
+        qCInfo(lcBus) << "结束停机后位置已停稳: X=" << lastXmm << "mm Y=" << lastYmm
+                      << "mm, 连续" << stopSettleStableSince.elapsed() << "ms 无变化"
+                      << "(共等待" << stopSettleElapsed.elapsed() << "ms)，发送 0x80 断使能";
         releaseMotors();
-    });
+        return;
+    }
+    if (stopSettleElapsed.elapsed() >= kStopSettleTimeoutMs) {
+        stopSettleActive = false;
+        qCCritical(lcBus) << "结束停机后等待位置停稳超时" << kStopSettleTimeoutMs
+                          << "ms：X=" << lastXmm << "mm Y=" << lastYmm
+                          << "mm X反馈" << xAge << "ms Y反馈" << yAge << "ms"
+                          << "；为避免用运动中的旧坐标重建坐标偏移，本次不发送 0x80，电机保持使能。"
+                          << "请检查位置回包/网络后重新点击结束或手动断开";
+    }
 }
 void ScanControlHuiChuan::on_backZero(){
     qCDebug(lcBus) << "回原: 由主界面下发 0xA4 位置指令，控制器 on_backZero 不处理";

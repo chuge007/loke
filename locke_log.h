@@ -5,6 +5,10 @@
 #include <QAbstractSocket>
 #include <QByteArray>
 #include <QString>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QStandardPaths>
 
 // 日志分类，可用环境变量 QT_LOGGING_RULES 单独开关，例如：
 //   QT_LOGGING_RULES="locke.bus.debug=true"   打开总线逐帧调试日志
@@ -19,6 +23,45 @@ Q_DECLARE_LOGGING_CATEGORY(lcScan)   // 扫查流程：路径、到位、重发�
 Q_DECLARE_LOGGING_CATEGORY(lcUi)     // 操作员动作：按钮、勾选
 
 namespace lockeLog {
+
+// 可写数据根目录：
+//   - 便携/现场旧布局：程序目录可写时继续用程序目录（log/、date/、scan_setting.ini 保持原位置）；
+//   - 安装到 Program Files 等只读目录时，普通用户拿不到写权限，
+//     自动回落到 %LOCALAPPDATA%/Locke（日志 log/、配置 date/settings.ini、scan_setting.ini）。
+inline QString dataRoot()
+{
+    static QString cached;
+    if (!cached.isEmpty())
+        return cached;
+
+    const auto writable = [](const QString &dirPath) {
+        QDir d(dirPath);
+        if (!d.exists() && !d.mkpath("."))
+            return false;
+        QFile probe(d.filePath(QString(".locke_write_probe_%1").arg(QCoreApplication::applicationPid())));
+        if (!probe.open(QIODevice::WriteOnly))
+            return false;
+        probe.close();
+        probe.remove();
+        return true;
+    };
+
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (writable(appDir + QStringLiteral("/log")) && writable(appDir + QStringLiteral("/date"))) {
+        cached = appDir;
+        return cached;
+    }
+
+    QString base = qEnvironmentVariable("LOCALAPPDATA");
+    if (base.isEmpty())
+        base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    if (base.isEmpty())
+        base = QDir::homePath() + QStringLiteral("/AppData/Local");
+    cached = base + QStringLiteral("/Locke");
+    QDir().mkpath(cached + QStringLiteral("/log"));
+    QDir().mkpath(cached + QStringLiteral("/date"));
+    return cached;
+}
 
 // 把 socket 状态/错误转成固定中文名，保证各控制器日志口径一致。
 // 非 ASCII 字面量统一走 fromUtf8：Qt5.12+MSVC 下 QStringLiteral("中文") 会被按 GBK 解析。

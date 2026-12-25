@@ -93,6 +93,14 @@ public slots:
     // 断使能/松开电机：默认不支持；汇川控制器按协议发 0x80(电机关闭)，电机可手推
     virtual void releaseMotors() {}
 
+    // 因位置回包异常（回包丢失/被改写）停扫时输出现场诊断：
+    // 连接/总线统计、本机网卡、WiFi 状态、到网关的 ping 结果。
+    virtual void logCommDiagnostics(const QString &reason) { Q_UNUSED(reason); }
+
+    // 把当前可信坐标立即落盘（每点到位/手动回原到位时调用），
+    // 避免异常退出/断电后位置记忆过期。
+    virtual void saveTrustedPositionNow() {}
+
 signals:
     void tcpStateChange(bool connected);
     void positionChangex(float posx);                   //轴位置变化
